@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+from typing import Annotated
+
 from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import Field
 
 from ..library import accessory_names, summarize_exercise, variant_id
+from ..speediance.api import InvalidCoursePlan, PlanNotFound
 from ..speediance.client import Rejected
+from ..speediance.course import course_actions, group_id, read_course
 from ..speediance.writes import build_template, read_template, sets_for_kind, validate_sets, verify
 from ._common import resolve_group
 
@@ -66,6 +71,26 @@ def get_workout(app, code: str) -> dict:
             exercise["kind"] = summarize_exercise(raw)["kind"]
             exercise["sets"] = sets_for_kind(exercise["kind"], exercise["sets"])
     return {**workout, "displayUnit": app.api.unit}
+
+
+def get_planned_session(app, course_id: Annotated[int, Field(strict=True, gt=0)]) -> dict:
+    """Read an official course's ordered exercises and prescribed sets. Pass the current numeric
+    courseId from browse_programs, not its stable courseCode. No booking or history is needed.
+    Weights already use displayUnit. AI plans and custom templates are not read by this tool.
+    """
+    if type(course_id) is not int or course_id <= 0:
+        raise ToolError("course_id must be a positive integer from browse_programs.")
+    try:
+        detail = app.api.course_plan(course_id)
+    except PlanNotFound:
+        raise ToolError(f"Official course {course_id} is unavailable. Use browse_programs to find its "
+                        "current courseId by title or stable courseCode.") from None
+    except InvalidCoursePlan as exc:
+        raise ToolError(str(exc)) from exc
+    actions = course_actions(detail)
+    ids = list(dict.fromkeys(gid for action in actions if (gid := group_id(action)) is not None))
+    groups = app.api.course_exercise_groups(ids)
+    return {**read_course(detail, actions, groups), "planType": "course", "displayUnit": app.api.unit}
 
 
 def _as_int(value, field: str, number: int) -> int:

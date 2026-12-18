@@ -185,9 +185,9 @@ class TestCredentialReloadAndRelogin(unittest.TestCase):
         barrier = threading.Barrier(2)
         original = client._relogin
 
-        def synced(stale):
+        def synced(stale, allow_password=True):
             barrier.wait(timeout=5)
-            return original(stale)
+            return original(stale, allow_password=allow_password)
 
         client._relogin = synced
         results = []

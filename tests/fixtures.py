@@ -258,6 +258,7 @@ def standard_routes() -> dict:
             lambda req: TEMPLATE_9001 if req.url.params.get("code") == "a" * 24 else None,
         ("POST", RESERVE_PATH): True,
         ("GET", "/api/mobile/exclusivePlan/page"): PROGRAMS,
+        ("GET", "/api/app/v2/course/page"): [],
         ("GET", "/api/app/exclusivePlan/77"): PROGRAM_77,
     }
     for item in LIBRARY:

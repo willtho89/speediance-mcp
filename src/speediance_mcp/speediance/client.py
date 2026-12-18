@@ -144,7 +144,8 @@ class SpeedianceClient:
         return headers
 
     def request(self, method: str, path: str, *, params=None, json=None, auth: bool = True,
-                _retry: bool = True, _login_as: str | None = None) -> Any:
+                _retry: bool = True, _login_as: str | None = None,
+                allow_password_relogin: bool = True) -> Any:
         if auth and not self.creds:
             raise AuthExpired("Not logged in to Speediance.")
         self._throttle()
@@ -165,13 +166,16 @@ class SpeedianceClient:
         code = body.get("code") if is_dict else None
         message = (body.get("message") or body.get("msg") or "") if is_dict else ""
         if resp.status_code == 401 or code in AUTH_CODES:
-            if auth and _retry and self._relogin(sent_token):
-                return self.request(method, path, params=params, json=json, auth=auth, _retry=False)
+            if auth and _retry and self._relogin(sent_token, allow_password=allow_password_relogin):
+                return self.request(method, path, params=params, json=json, auth=auth, _retry=False,
+                                    allow_password_relogin=allow_password_relogin)
             raise AuthExpired(message or "Speediance login expired.")
         if code == DISPLACED_CODE and auth:
             client_type = self.creds.client_type if self.creds else DEFAULT_CLIENT_TYPE
-            if (_retry and self._relogin(sent_token, allow_password=client_type in RELOGIN_ON_DISPLACEMENT)):
-                return self.request(method, path, params=params, json=json, auth=auth, _retry=False)
+            if (_retry and self._relogin(sent_token, allow_password=allow_password_relogin
+                                         and client_type in RELOGIN_ON_DISPLACEMENT)):
+                return self.request(method, path, params=params, json=json, auth=auth, _retry=False,
+                                    allow_password_relogin=allow_password_relogin)
             raise AuthExpired(f"Speediance was signed in elsewhere with the same client type ({client_type}), "
                               "which ended this session.")
         if code not in (None, 0):

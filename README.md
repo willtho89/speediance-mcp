@@ -320,7 +320,8 @@ data dir; `create_workout` and `update_workout` flag any avoided exercise they w
 | `delete_workout` | Delete a workout |
 | `schedule_workout` | Put a workout on a day |
 | `unschedule_workout` | Take a workout off a day |
-| `browse_programs` | Speediance's official programs |
+| `browse_programs` | Official program pages, week-by-week schedules and course search |
+| `get_planned_session` | Read an official course's exercises and prescribed sets without booking |
 | `get_preferences` | The coaching memory |
 | `set_preferences` | Goal, training days, session length, load anchors, owned and unusable equipment |
 | `remember_fact` | Save one curated fact: a hard/soft constraint, preference, goal or observation (max 600 characters; near-duplicates are refused; `supersedes` replaces older facts) |
@@ -336,13 +337,33 @@ data dir; `create_workout` and `update_workout` flag any avoided exercise they w
 `get_session_detail`, `get_exercise_history`, `get_athlete_snapshot`, `get_strength_profile`, `list_exercises`,
 `mark_exercise`, `list_my_workouts`, `get_workout`, `create_workout`, `update_workout`, `delete_workout`,
 `schedule_workout`, `suggest_load`, `get_preferences`, `set_preferences`, `remember_fact` and `forget_fact`.
-The other 13 are new: `get_heart_rate`, `get_training_stats`, `compare_sessions`, `get_exercise`,
+The other 14 are new: `get_heart_rate`, `get_training_stats`, `compare_sessions`, `get_exercise`,
 `list_accessories`, `unschedule_workout`, `browse_programs`, `list_facts`, `import_facts`,
-`get_muscle_balance`, `log_off_machine_workout`, `get_off_machine_log` and `delete_off_machine_day`.
+`get_muscle_balance`, `log_off_machine_workout`, `get_off_machine_log`, `delete_off_machine_day` and
+`get_planned_session`.
 `set_preferences`,
 `suggest_load` and `create_workout` take simpler inputs: typed preference fields instead of one JSON blob, and
 no Dynamic Weight modes or RM presets yet. `remember_fact` and `forget_fact` differ from GM Manager's (see
 below).
+
+**Official course catalog:** `browse_programs(program_id=…)` returns `schedule` (weeks, days and courses).
+Each course has a stable `courseCode` and, when valid, a numeric `courseId` for the current version. Pass that
+number to `get_planned_session(course_id=…)`; no booking, calendar lookup or training history is needed.
+Prescriptions are in exercise order, with reps or seconds when the exercise kind is known (`count` otherwise),
+weight in `displayUnit`, and rest in seconds when provided. Missing values are not replaced with defaults.
+If an old ID no longer works, search the catalog by exact `courseCode` or by title to get the current ID.
+These tools do not book courses or read AI plans; template tools are unchanged.
+
+For list/search pages, use `browse_programs(query="strength", offset=0, limit=50)`. The default limit is 50
+per list (range 1–100). `count` and `courseCount` are totals after filtering, not page lengths. Repeat the
+same query with `nextOffset` for programs or `courseNextOffset` for courses; `null` means that list has no
+next page. A blank query lists only programs. List rows without a valid numeric ID are ignored.
+Counts use fresh summary pages, not individual course details;
+the calls report an error rather than a partial count if upstream pagination stalls or reaches its safety limit.
+Schedules are not paginated. Read-only catalog calls do not automatically sign in again if the login expires.
+
+The interim catalog adapts the read portions of [pookey's program work (upstream #3)](https://github.com/labatt/speediance-mcp/pull/3)
+and [official course detail (upstream #6)](https://github.com/labatt/speediance-mcp/pull/6).
 
 **Coaching facts** are curated rather than free text. Each fact has a `kind` — a `constraint` (with `severity`
 `hard` or `soft`), a `preference`, a `goal` or an `observation` — and a `category` (`injury`, `equipment`,

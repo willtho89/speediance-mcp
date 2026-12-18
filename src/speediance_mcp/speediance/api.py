@@ -17,10 +17,27 @@ HISTORY_TTL = 600.0
 LIBRARY_TTL = 24 * 3600.0
 LIBRARY_BATCH = 50
 STATS_PAGE = 50
+PROGRAM_PAGE = 200
+COURSE_PAGE = 100
+CATALOG_MAX_PAGES = 100
+COURSE_PLAN_ROUTE = "/api/app/v2/course/info/{course_id}"
+PLAN_MISSING_CODE = 100026
 
 
 class SessionNotFound(SpeedianceError):
     """The training id is not in this account's history."""
+
+
+class CatalogPageError(SpeedianceError):
+    """The catalog cannot be paged reliably."""
+
+
+class PlanNotFound(SpeedianceError):
+    """The current official course id is unavailable."""
+
+
+class InvalidCoursePlan(SpeedianceError):
+    """The response is not a prescription for the requested official course."""
 
 
 class SpeedianceAPI:
@@ -219,7 +236,69 @@ class SpeedianceAPI:
 
     # --- programs --------------------------------------------------------------
     def programs(self) -> list[dict]:
-        return self.client.get("/api/mobile/exclusivePlan/page", params={"pageNo": 1, "pageSize": 200}) or []
+        return self._catalog("/api/mobile/exclusivePlan/page", PROGRAM_PAGE)
+
+    def courses(self) -> list[dict]:
+        # The course endpoint expects the plural spelling; larger page sizes can fail.
+        return self._catalog("/api/app/v2/course/page", COURSE_PAGE, deviceTypes=self.device_type)
+
+    def _catalog(self, path: str, size: int, **params: int) -> list[dict]:
+        rows: list[dict] = []
+        seen: set[int] = set()
+        for page in range(1, CATALOG_MAX_PAGES + 1):
+            data = self._catalog_get(path, {"pageNo": page, "pageSize": size, **params})
+            if data is None or data == []:
+                return rows
+            if not isinstance(data, list) or len(data) > size:
+                raise CatalogPageError("Speediance returned an invalid catalog page.")
+            for row in data:
+                if not isinstance(row, dict):
+                    continue
+                handle = row.get("id")
+                if type(handle) is not int or handle <= 0:
+                    continue  # An unopenable row is not a result or a separate version.
+                if handle in seen:
+                    raise CatalogPageError("Speediance repeated a catalog entry; cannot continue reliably.")
+                seen.add(handle)
+                rows.append(row)
+            if len(data) < size:
+                return rows
+        raise CatalogPageError("Speediance catalog page limit reached; cannot return a complete count.")
 
     def program(self, program_id) -> dict:
-        return self.client.get(f"/api/app/exclusivePlan/{int(program_id)}") or {}
+        return self._catalog_get(f"/api/app/exclusivePlan/{int(program_id)}") or {}
+
+    def _catalog_get(self, path: str, params=None) -> Any:
+        # A read-only catalog call must not implicitly POST a password re-login.
+        return self.client.request("GET", path, params=params, allow_password_relogin=False)
+
+    def course_plan(self, course_id: int) -> dict:
+        if type(course_id) is not int or course_id <= 0:
+            raise ValueError("course_id must be a positive integer from browse_programs.")
+        try:
+            data = self._catalog_get(COURSE_PLAN_ROUTE.format(course_id=course_id), {"weightConfig": 1})
+        except NotFound as exc:
+            raise PlanNotFound() from exc
+        except Rejected as exc:
+            if str(exc.code) == str(PLAN_MISSING_CODE):
+                raise PlanNotFound() from exc
+            raise
+        if data is None or data == {}:
+            raise PlanNotFound()
+        if (not isinstance(data, dict) or type(data.get("id")) is not int
+                or data["id"] != course_id or data.get("isAICourse") not in (None, False)):
+            raise InvalidCoursePlan("Speediance did not return the requested official course.")
+        return data
+
+    def course_exercise_groups(self, ids: list[int]) -> list[dict]:
+        """Read only the exercise kinds needed for one prescription, without the library cache."""
+        groups = []
+        for start in range(0, len(ids), LIBRARY_BATCH):
+            params = [("ids", gid) for gid in ids[start:start + LIBRARY_BATCH]]
+            try:
+                data = self._catalog_get("/api/app/actionLibraryGroup/list", params)
+            except NotFound:
+                continue  # No library metadata: retain an unlabelled count.
+            if isinstance(data, list):
+                groups.extend(row for row in data if isinstance(row, dict))
+        return groups
