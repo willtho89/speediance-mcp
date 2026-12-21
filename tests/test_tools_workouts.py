@@ -34,17 +34,19 @@ class TemplateStore:
                    "actionNum": len(body["actionLibraryList"]), "durationMinute": 20}
             self.rows.append(row)
             self.next_id += 1
-        self.details[row["code"]] = {"id": row["id"], "code": row["code"], "name": body["name"], "actionLibraryList": [
-            {"sort": i + 1, "title": f"ex {i + 1}", "actionLibraryId": a["actionLibraryId"],
-             "templatePresetId": a["templatePresetId"], "setsAndReps": a["setsAndReps"],
-             "weights": ",".join(f"{float(w) / self.weight_divisor:.1f}" for w in a["weights"].split(",")),
-             "level": a["level"], "leftRight": a["leftRight"], "breakTime2": a["breakTime2"]}
-            for i, a in enumerate(body["actionLibraryList"])]}
-        for sent, stored in zip(body["actionLibraryList"], self.details[row["code"]]["actionLibraryList"]):
-            stored["sportMode"] = sent["sportMode"]
-            if self.kg_server and sent["templatePresetId"] <= 0:
-                # A kg account's server reads a non-positive preset's weights as pounds (live, 2026-08-01).
-                stored["weights"] = ",".join(f"{float(w) / 2.2:.1f}" for w in stored["weights"].split(","))
+        self.details[row["code"]] = {**body, "id": row["id"], "code": row["code"], "actionLibraryList": []}
+        for i, sent in enumerate(body["actionLibraryList"], 1):
+            stored = {**sent, "sort": i, "title": f"ex {i}"}
+            divisor = self.weight_divisor
+            if self.kg_server and int(sent.get("templatePresetId") or 0) <= 0:
+                divisor *= 2.2
+                if "capacity" in stored:
+                    stored["capacity"] = float(stored["capacity"]) / 2.2
+            if divisor != 1 and stored.get("weights"):
+                stored["weights"] = ",".join(f"{float(w) / divisor:.12g}" for w in stored["weights"].split(","))
+            self.details[row["code"]]["actionLibraryList"].append(stored)
+        if self.kg_server:
+            self.details[row["code"]]["totalCapacity"] = body["totalCapacity"] / 2.2
         return True
 
     def delete(self, request):
@@ -456,8 +458,8 @@ class TestRebuildRefusesPresetLoads(unittest.TestCase):
     def test_app_preset_refuses_even_with_weights(self):
         self.assert_refused(self.store_with(templatePresetId=8))
 
-    def test_missing_or_zero_weight_refuses_rename(self):
-        for weights in ("0,0", "", "30.0,", "30.0,0"):
+    def test_missing_or_malformed_weight_refuses_rename(self):
+        for weights in ("", "30.0,", "30.0,no"):
             with self.subTest(weights=weights):
                 self.assert_refused(self.store_with(weights=weights))
 
@@ -468,3 +470,153 @@ class TestRebuildRefusesPresetLoads(unittest.TestCase):
                 app, _ = make_app(self, store.routes())
                 workouts.update_workout(app, "a" * 24, name="Pull Day v2")
                 self.assertEqual(len(store.posts), 1)
+
+
+class TestExactPreservation(unittest.TestCase):
+    def set_up_store(self, *, kg=False):
+        store = TemplateStore(kg_server=kg)
+        action = store.details["a" * 24]["actionLibraryList"][0]
+        action.update(groupId=321, templatePresetId=3, weights="31.75,40.125", counterweight2="17,17",
+                      counterweight="44,45", breakTime="20,30", completionMethod="4,4", countType="3,3",
+                      selectCompletionMethod="0,0", sportMode="3,2", capacity=782.25)
+        return store, copy.deepcopy(action)
+
+    def test_rename_keeps_the_original_positive_preset_and_wire_fields(self):
+        store, before = self.set_up_store(kg=True)
+        app, _ = make_app(self, store.routes(), creds=KG_CREDS)
+        result = workouts.update_workout(app, "a" * 24, name="New name")
+        self.assertTrue(result["verified"], result.get("mismatches"))
+        sent = store.posts[0]["actionLibraryList"][0]
+        self.assertEqual({k: sent[k] for k in before if k not in ("sort", "title")},
+                         {k: v for k, v in before.items() if k not in ("sort", "title")})
+
+    def test_rename_keeps_legacy_direct_zero_and_precision(self):
+        store, _ = self.set_up_store(kg=True)
+        store.details["a" * 24]["actionLibraryList"][0].update(templatePresetId=-1, weights="0,37.125",
+                                                               counterweight2="", counterweight="")
+        app, _ = make_app(self, store.routes(), creds=KG_CREDS)
+        result = workouts.update_workout(app, "a" * 24, name="New name")
+        self.assertTrue(result["verified"], result.get("mismatches"))
+        self.assertEqual(workouts.get_workout(app, result["code"])["exercises"][0]["sets"][1]["weight"], 37.125)
+
+    def test_reordered_round_trip_keeps_unedited_prescription(self):
+        store, before = self.set_up_store(kg=True)
+        app, _ = make_app(self, store.routes(), creds=KG_CREDS)
+        saved = workouts.get_workout(app, "a" * 24)["exercises"]
+        result = workouts.update_workout(app, "a" * 24, exercises=[PUSH[2], *saved])
+        self.assertTrue(result["verified"], result.get("mismatches"))
+        sent = store.posts[0]["actionLibraryList"][1]
+        self.assertEqual({k: sent[k] for k in before if k not in ("sort", "title")},
+                         {k: v for k, v in before.items() if k not in ("sort", "title")})
+
+    def test_same_variant_with_distinct_hidden_settings_is_ambiguous(self):
+        store, second = self.set_up_store()
+        second.update(counterweight="90,90", sort=2)
+        store.details["a" * 24]["actionLibraryList"].append(second)
+        app, fake = make_app(self, store.routes())
+        current = workouts.get_workout(app, "a" * 24)["exercises"]
+        with self.assertRaisesRegex(ToolError, "ambiguous"):
+            workouts.update_workout(app, "a" * 24, exercises=current)
+        self.assertEqual(fake.calls("POST", fx.SAVE_TEMPLATE_PATH), [])
+
+    def test_changed_movement_drops_counterweight_and_reports_it(self):
+        store, _ = self.set_up_store()
+        app, _ = make_app(self, store.routes())
+        result = workouts.update_workout(app, "a" * 24, exercises=PUSH[:1])
+        sent = store.posts[0]["actionLibraryList"][0]
+        self.assertEqual((sent["templatePresetId"], sent["counterweight2"], sent["counterweight"]), (-1, "", ""))
+        self.assertEqual(result["counterweightDropped"], ["Barbell Bent Over Row"])
+
+    def test_missing_detail_prevents_an_exercise_list_update(self):
+        store = TemplateStore()
+        store.details.clear()
+        app, fake = make_app(self, store.routes())
+        with self.assertRaisesRegex(ToolError, "no detail"):
+            workouts.update_workout(app, "a" * 24, exercises=PUSH[:1])
+        self.assertEqual(fake.calls("POST", fx.SAVE_TEMPLATE_PATH), [])
+
+    def test_invalid_integer_fields_do_not_reach_post(self):
+        store = TemplateStore()
+        app, fake = make_app(self, store.routes())
+        for overrides, set_overrides in (({"actionLibraryId": 3210.5}, {}), ({"rest_seconds": 7.5}, {}),
+                                         ({"group_id": True}, {}), ({}, {"rest": "junk"}),
+                                         ({"selectCompletionMethod": "1,2"}, {})):
+            with self.subTest(overrides=overrides, set_overrides=set_overrides), self.assertRaises(ToolError):
+                workouts.create_workout(app, "Invalid", [{"name": "bent over row", **overrides,
+                                         "sets": [{"reps": 8, "weight": 50, **set_overrides}]}])
+        self.assertEqual(fake.calls("POST", fx.SAVE_TEMPLATE_PATH), [])
+
+
+class TestRoundTripKeepsStoredMovement(unittest.TestCase):
+    """get_workout -> edit -> update_workout must not swap an untouched movement's variant or its
+    completion setting (seen live 2026-10-05: a "Chest Stretch" came back as a different exercise,
+    and timed movements' selectCompletionMethod went 0 -> 1)."""
+
+    def routes_with_second_variant(self, store):
+        library = copy.deepcopy(fx.LIBRARY)
+        row = next(raw for raw in library if raw["id"] == 321)
+        row["actionLibraryList"].append({"id": 3215, "videoPath": "https://example.test/321b.mp4"})
+        table = store.routes()
+        table[("GET", "/api/app/actionLibraryGroup/list")] = fx.batch_route(library)
+        return table
+
+    def test_action_library_id_pins_the_variant(self):
+        store = TemplateStore()
+        app, _ = make_app(self, self.routes_with_second_variant(store))
+        workouts.update_workout(app, "a" * 24, exercises=[
+            {"name": "bent over row", "actionLibraryId": 3215, "sets": [{"reps": 8, "weight": 50}]}])
+        self.assertEqual(store.posts[0]["actionLibraryList"][0]["actionLibraryId"], 3215)
+
+    def test_without_action_library_id_the_first_variant_is_used(self):
+        store = TemplateStore()
+        app, _ = make_app(self, self.routes_with_second_variant(store))
+        workouts.update_workout(app, "a" * 24, exercises=[
+            {"name": "bent over row", "sets": [{"reps": 8, "weight": 50}]}])
+        self.assertEqual(store.posts[0]["actionLibraryList"][0]["actionLibraryId"], 3210)
+
+    def test_action_library_id_alone_resolves_the_group(self):
+        store = TemplateStore()
+        app, _ = make_app(self, store.routes())
+        workouts.update_workout(app, "a" * 24, exercises=[
+            {"actionLibraryId": 2940, "sets": [{"reps": 10, "weight": 20}]}])
+        self.assertEqual(store.posts[0]["actionLibraryList"][0]["groupId"], 294)
+
+    def test_get_workout_output_round_trips(self):
+        store = TemplateStore()
+        detail = copy.deepcopy(fx.TEMPLATE_9001)
+        detail["actionLibraryList"][0]["actionLibraryId"] = 3215
+        detail["actionLibraryList"][0]["selectCompletionMethod"] = "0,0"
+        store.details[fx.TEMPLATES[0]["code"]] = detail
+        app, _ = make_app(self, self.routes_with_second_variant(store))
+        current = workouts.get_workout(app, "a" * 24)
+        workouts.update_workout(app, "a" * 24, exercises=current["exercises"])
+        sent = store.posts[0]["actionLibraryList"][0]
+        self.assertEqual((sent["actionLibraryId"], sent["selectCompletionMethod"]), (3215, "0,0"))
+
+    def test_mismatched_group_and_variant_writes_nothing(self):
+        store = TemplateStore()
+        app, fake = make_app(self, store.routes())
+        with self.assertRaises(ToolError) as cm:
+            workouts.update_workout(app, "a" * 24, exercises=[
+                {"group_id": 416, "actionLibraryId": 3210, "sets": [{"reps": 8, "weight": 50}]}])
+        self.assertIn("belongs to group_id 321", str(cm.exception))
+        self.assertEqual(fake.calls("POST", fx.SAVE_TEMPLATE_PATH), [])
+
+    def test_unknown_variant_writes_nothing(self):
+        store = TemplateStore()
+        app, fake = make_app(self, store.routes())
+        with self.assertRaises(ToolError):
+            workouts.update_workout(app, "a" * 24, exercises=[
+                {"actionLibraryId": 999999, "sets": [{"reps": 8, "weight": 50}]}])
+        self.assertEqual(fake.calls("POST", fx.SAVE_TEMPLATE_PATH), [])
+
+    def test_bad_completion_method_writes_nothing(self):
+        store = TemplateStore()
+        app, fake = make_app(self, store.routes())
+        for value in ("1,x", "-1", True):
+            with self.subTest(value=value):
+                with self.assertRaises(ToolError):
+                    workouts.update_workout(app, "a" * 24, exercises=[
+                        {"name": "bent over row", "selectCompletionMethod": value,
+                         "sets": [{"reps": 8, "weight": 50}]}])
+        self.assertEqual(fake.calls("POST", fx.SAVE_TEMPLATE_PATH), [])

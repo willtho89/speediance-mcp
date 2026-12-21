@@ -11,6 +11,7 @@ empty; a kg account's loads are 0.5 kg steps below 10 kg and whole kg from 10 up
 from __future__ import annotations
 
 import math
+from decimal import Decimal
 
 KG_LB_SCALE = 2.2
 MAX_WEIGHT = 1000.0
@@ -35,6 +36,11 @@ PRESET_NAMES = {-1: "Customize", 1: "Gain Muscle", 3: "Stamina", 5: "Strength"}
 # eccentric set is not stored anywhere: the user dials it in on the machine.
 SET_MODES = {"standard": 1, "chain": 2, "eccentric": 3}
 MODE_NAMES = {code: name for name, code in SET_MODES.items()}
+ACTION_WRITE_FIELDS = (
+    "groupId", "actionLibraryId", "templatePresetId", "setsAndReps", "breakTime", "breakTime2",
+    "sportMode", "leftRight", "selectCompletionMethod", "completionMethod", "countType",
+    "weights", "counterweight2", "counterweight", "level", "capacity",
+)
 
 
 def _int(value, default=0) -> int:
@@ -56,7 +62,7 @@ def _csv(value) -> list[str]:
     return [part.strip() for part in text.split(",")] if text else []
 
 
-def _weight(raw: dict, number: int, *, unit: str | None = None) -> float:
+def _weight(raw: dict, number: int, *, unit: str | None = None, matching: bool = False) -> float:
     """A reps set's weight: int/float or a plain numeric string, finite, 0-1000, at most one
     decimal place. Anything else — missing, a bool, "50 lb", NaN, inf, too many decimals — is a
     ValueError rather than a silent coercion to 0 or a silently rounded value."""
@@ -69,6 +75,10 @@ def _weight(raw: dict, number: int, *, unit: str | None = None) -> float:
         raise ValueError(f"set {number}: weight must be a number") from None
     if not math.isfinite(value):
         raise ValueError(f"set {number}: weight must be a number")
+    if matching:
+        if value < 0:
+            raise ValueError(f"set {number}: weight must be non-negative")
+        return value  # only for equality against existing data; never build a new action from this
     if unit == "kg":
         return _kg_load(value, number)
     if value < 0 or value > MAX_WEIGHT:
@@ -88,7 +98,7 @@ def _whole(raw: dict, key: str, number: int) -> int:
         raise ValueError(f"set {number}: {key} must be a whole number")
     try:
         as_float = float(value)
-    except ValueError:
+    except (ValueError, OverflowError):
         raise ValueError(f"set {number}: {key} must be a whole number") from None
     if not math.isfinite(as_float) or as_float != int(as_float):
         raise ValueError(f"set {number}: {key} must be a whole number")
@@ -105,7 +115,7 @@ def _set_side(raw: dict, number: int) -> int | None:
         raise error
     try:
         as_float = float(value)
-    except ValueError:
+    except (ValueError, OverflowError):
         raise error from None
     if as_float not in (0, 1, 2):
         raise error
@@ -152,9 +162,9 @@ def _kg_load(weight: float, number: int) -> float:
                      f"templates hold whole kg only, so use {low} or {high}")
 
 
-def validate_sets(kind: str, sets, default_rest: int = 60, *, unit: str | None = None) -> list[dict]:
-    """Sets as the builder takes them. unit="kg" also enforces the kg template grid; the rebuild of a
-    stored template leaves it out, so loads Speediance already holds go back unchanged."""
+def validate_sets(kind: str, sets, default_rest: int = 60, *, unit: str | None = None,
+                  matching: bool = False) -> list[dict]:
+    """Validate new sets; matching=True only parses loads for equality with existing wire data."""
     if not isinstance(sets, list) or not sets:
         raise ValueError("needs at least one set")
     if len(sets) > 20:
@@ -165,12 +175,13 @@ def validate_sets(kind: str, sets, default_rest: int = 60, *, unit: str | None =
             raise ValueError(f"set {number} must be an object")
         side = _set_side(raw, number)
         mode = _set_mode(raw, number)
-        rest = _int(raw.get("rest", raw.get("rest_seconds", default_rest)), default_rest)
+        rest_value = raw.get("rest", raw.get("rest_seconds"))
+        rest = default_rest if rest_value is None else _whole({"rest": rest_value}, "rest", number)
         if not 0 <= rest <= 600:
             raise ValueError(f"set {number}: rest must be 0-600 seconds")
         if kind == "reps":
             reps = _whole(raw, "reps", number)
-            weight = _weight(raw, number, unit=unit)
+            weight = _weight(raw, number, unit=unit, matching=matching)
             if not 1 <= reps <= 100:
                 raise ValueError(f"set {number}: reps must be 1-100")
             out.append({"reps": reps, "weight": weight, "side": side, "rest": rest, "mode": mode})
@@ -209,6 +220,12 @@ def build_template(name: str, specs: list[dict], *, unit: str, device_type: int,
     not applied here: the server's unit handling is wire_body's, at save time."""
     actions, total = [], 0.0
     for spec in specs:
+        if "storedAction" in spec:
+            action = spec["storedAction"]
+            actions.append(action)
+            if spec["kind"] == "reps" or action.get("capacity") is not None:
+                total += stored_capacity(action)
+            continue
         sets, kind = spec["sets"], spec["kind"]
         timed = kind != "reps"
         capacity = 0.0 if timed else sum(s["reps"] * s["weight"] for s in sets)
@@ -234,7 +251,7 @@ def build_template(name: str, specs: list[dict], *, unit: str, device_type: int,
             "capacity": round(capacity, 1),
         })
     body = {"name": name, "actionLibraryList": actions,
-            "totalCapacity": round(total, 1),
+            "totalCapacity": total if any("storedAction" in spec for spec in specs) else round(total, 1),
             "deviceType": int(device_type), "bgColor": 0}
     if template_id is not None:
         body["id"] = int(template_id)
@@ -253,11 +270,97 @@ def wire_body(body: dict, unit: str) -> dict:
     for action in body["actionLibraryList"]:
         action = dict(action)
         if _int(action.get("templatePresetId")) <= 0:
-            action["weights"] = ",".join(f"{(_float(w) or 0.0) * KG_LB_SCALE:.2f}" for w in _csv(action["weights"]))
-            action["capacity"] = round((action.get("capacity") or 0.0) * KG_LB_SCALE, 2)
+            if action.get("weights") not in (None, ""):
+                # Use decimal arithmetic: an existing load can have more precision than a newly
+                # programmed load, and copying it must not quantize it onto the new-load grid.
+                action["weights"] = ",".join(_scale_weight(w) for w in _csv(action["weights"]))
+            if action.get("capacity") is not None:
+                action["capacity"] = float(Decimal(str(action["capacity"])) * Decimal(str(KG_LB_SCALE)))
         actions.append(action)
     return {**body, "actionLibraryList": actions,
-            "totalCapacity": round((body.get("totalCapacity") or 0.0) * KG_LB_SCALE, 1)}
+            "totalCapacity": float(Decimal(str(body["totalCapacity"])) * Decimal(str(KG_LB_SCALE)))}
+
+
+def _scale_weight(value: str) -> str:
+    text = format(Decimal(value) * Decimal(str(KG_LB_SCALE)), "f")
+    whole, _, fraction = text.partition(".")
+    return f"{whole}.{fraction.rstrip('0').ljust(2, '0')}"
+
+
+def stored_actions(detail: dict) -> list[dict]:
+    """Template detail order; refuse a partial/malformed prescription before a full-list edit."""
+    actions = detail.get("actionLibraryList")
+    if not isinstance(actions, list) or not actions or not all(isinstance(a, dict) for a in actions):
+        raise ValueError("Speediance returned no usable actionLibraryList")
+    return sorted(actions, key=lambda a: _whole(a, "sort", 0))
+
+
+def stored_number(value) -> float | None:
+    n = _float(value) if not isinstance(value, bool) else None
+    return n if n is not None and math.isfinite(n) and n >= 0 else None
+
+
+def stored_capacity(action: dict) -> float:
+    """Use stored capacity if available; a legacy detail can omit the derived value."""
+    if action.get("capacity") is not None:
+        capacity = stored_number(action["capacity"])
+        if capacity is None:
+            raise ValueError("stored capacity is not a finite non-negative number")
+        return capacity
+    return sum(int(c) * float(w) for c, w in zip(_csv(action.get("setsAndReps")), _csv(action.get("weights"))))
+
+
+def preserve_action(action: dict, *, group_id: int, kind: str) -> dict:
+    """Copy the writable prescription, never read-side metadata or synthesized set defaults."""
+    counts = _csv(action.get("setsAndReps"))
+    if not counts or not all(c.isascii() and c.isdigit() and int(c) > 0 for c in counts):
+        raise ValueError("stored reps/seconds are missing or invalid")
+    preset = action.get("templatePresetId")
+    if preset not in (None, "") and _whole(action, "templatePresetId", 0) not in (0, *PRESET_NAMES):
+        raise ValueError(f"stored preset {preset!r} cannot be preserved safely")
+    for key in ("breakTime", "breakTime2", "sportMode", "leftRight", "selectCompletionMethod", "completionMethod",
+                "countType", "level"):
+        fields = _csv(action.get(key))
+        if fields and (len(fields) != len(counts) or not all(x.isascii() and x.isdigit() for x in fields)):
+            raise ValueError(f"stored {key} is invalid or does not match the set count")
+    if any(x not in ("0", "1", "2") for x in _csv(action.get("leftRight"))):
+        raise ValueError("stored side is invalid")
+    if kind == "level" and (not _csv(action.get("level")) or any(int(v) < 1 for v in _csv(action["level"]))):
+        raise ValueError("stored Vita level is missing or invalid")
+    weights = _csv(action.get("weights"))
+    if (kind == "reps" or weights) and (len(weights) != len(counts) or any(stored_number(v) is None for v in weights)):
+        raise ValueError("stored weights are missing or invalid")
+    for key in ("counterweight", "counterweight2"):
+        if action.get(key) is not None and not isinstance(action[key], (str, int, float)):
+            raise ValueError(f"stored {key} cannot be preserved safely")
+    stored_capacity(action)
+    output = {key: action[key] for key in ACTION_WRITE_FIELDS if key in action}
+    output.setdefault("groupId", group_id)
+    return output
+
+
+def matches_prescription(action: dict, spec: dict, original: dict) -> bool:
+    """Compare only user-visible prescription, before carrying any opaque metadata."""
+    requested = spec["sets"]
+    stored = read_template({"actionLibraryList": [action]})["exercises"][0]["sets"]
+    if len(stored) != len(requested):
+        return False
+    for index, (s, r, raw) in enumerate(zip(stored, requested, original["sets"])):
+        if s["count"] != r.get("reps", r.get("seconds")) or (s["rest"] if s["rest"] is not None else 60) != r["rest"]:
+            return False
+        if "mode" in raw and raw["mode"] is not None and s["mode"] != r["mode"]:
+            return False
+        side = r["side"] if "side" in raw else int(_side(spec, r, index)) or None
+        if s["side"] != side or (spec["kind"] == "level" and s["level"] != r["level"]):
+            return False
+        if spec["kind"] == "reps" and (s["weight"] is None or not _same_load(s["weight"], r["weight"])):
+            return False
+    completion = spec.get("selectCompletionMethod")
+    return completion is None or _csv(completion) == (_csv(action.get("selectCompletionMethod")) or ["1"] * len(stored))
+
+
+def _same_load(a: float | None, b: float | None) -> bool:
+    return a is not None and b is not None and math.isclose(a, b, rel_tol=0, abs_tol=FLOAT_DRIFT)
 
 
 def read_template(detail: dict) -> dict:
@@ -308,31 +411,33 @@ def verify(body: dict, stored: dict | None) -> list[str]:
     problems = []
     for number, (s, g) in enumerate(zip(sent, got), 1):
         label = g.get("title") or f"exercise {number}"
-        if s["actionLibraryId"] != g.get("actionLibraryId"):
+        if str(s["actionLibraryId"]) != str(g.get("actionLibraryId")):
             problems.append(f"{label}: exercise sent {s['actionLibraryId']} but stored {g.get('actionLibraryId')}")
-        if _csv(s["setsAndReps"]) != _csv(g.get("setsAndReps")):
-            problems.append(f"{label}: reps/seconds sent {s['setsAndReps']} but stored {g.get('setsAndReps')}")
-        sent_w = [_float(x) for x in _csv(s["weights"])]
+        fields = (("setsAndReps", "reps/seconds", None), ("leftRight", "sides", "0"),
+                  ("level", "levels", "0"), ("sportMode", "set modes", "1"),
+                  ("selectCompletionMethod", "selectCompletionMethod", "1"),
+                  ("completionMethod", "completionMethod", "1"), ("countType", "countType", "1"),
+                  ("breakTime2", "rest", None), ("breakTime", "breakTime", None),
+                  ("counterweight", "counterweight", None), ("counterweight2", "counterweight2", None))
+        count = len(_csv(s["setsAndReps"]))
+        for key, desc, default in fields:
+            sent_parts, got_parts = _csv(s.get(key)), _csv(g.get(key))
+            if key == "breakTime" and not got_parts and sent_parts == _csv(s.get("breakTime2")):
+                got_parts = _csv(g.get("breakTime2"))  # older detail omits the duplicate rest field
+            if key in ("completionMethod", "countType") and _csv(s.get("level")) not in ([], ["0"] * count):
+                default = "2"  # legacy Vita details omit these when using the ordinary timed mode
+            if default is not None:
+                sent_parts = sent_parts or [default] * count
+                got_parts = got_parts or [default] * count
+            if sent_parts != got_parts:
+                problems.append(f"{label}: {desc} sent {s.get(key)} but stored {g.get(key)}")
+        sent_w = [_float(x) for x in _csv(s.get("weights"))]
         got_w = [_float(x) for x in _csv(g.get("weights"))]
         if got_w or any(sent_w):
-            if len(sent_w) != len(got_w) or any(a is None or b is None or not math.isclose(a, b, rel_tol=0,
-                                                                                        abs_tol=FLOAT_DRIFT)
-                                               for a, b in zip(sent_w, got_w)):
-                problems.append(f"{label}: weights sent {s['weights']} but stored {g.get('weights')}")
-        sent_sides, got_sides = _csv(s["leftRight"]), _csv(g.get("leftRight"))
-        if (got_sides or any(_int(x) for x in sent_sides)) and sent_sides != got_sides:
-            problems.append(f"{label}: sides sent {s['leftRight']} but stored {g.get('leftRight')}")
-        sent_levels_raw, got_levels_raw = _csv(s["level"]), _csv(g.get("level"))
-        sent_levels = [_int(x) for x in sent_levels_raw]
-        got_levels = [_int(x) for x in got_levels_raw]
-        if (got_levels_raw or any(sent_levels)) and sent_levels != got_levels:
-            problems.append(f"{label}: levels sent {s['level']} but stored {g.get('level')}")
-        sent_modes = [_int(x, 1) for x in _csv(s["sportMode"])]
-        got_modes = [_int(x, 1) for x in _csv(g.get("sportMode"))]
-        if (got_modes or any(m != 1 for m in sent_modes)) and sent_modes != got_modes:
-            problems.append(f"{label}: set modes sent {s['sportMode']} but stored {g.get('sportMode')}")
-        if _csv(s["breakTime2"]) != _csv(g.get("breakTime2")):
-            problems.append(f"{label}: rest sent {s['breakTime2']} but stored {g.get('breakTime2')}")
-        if g.get("templatePresetId") is not None and s["templatePresetId"] != g.get("templatePresetId"):
-            problems.append(f"{label}: preset sent {s['templatePresetId']} but stored {g.get('templatePresetId')}")
+            if len(sent_w) != len(got_w) or any(not _same_load(a, b) for a, b in zip(sent_w, got_w)):
+                problems.append(f"{label}: weights sent {s.get('weights')} but stored {g.get('weights')}")
+        if str(s.get("templatePresetId")) != str(g.get("templatePresetId")):
+            problems.append(f"{label}: preset sent {s.get('templatePresetId')} but stored {g.get('templatePresetId')}")
+        if g.get("groupId") is not None and str(s.get("groupId")) != str(g["groupId"]):
+            problems.append(f"{label}: group sent {s.get('groupId')} but stored {g['groupId']}")
     return problems

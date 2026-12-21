@@ -258,6 +258,16 @@ class TestValidateWeights(unittest.TestCase):
 
 
 class TestVerifyStricter(unittest.TestCase):
+    def test_lost_completion_or_counterweight_is_not_verified(self):
+        sent = writes.build_template("x", [ROW], unit="lb", device_type=1)
+        action = sent["actionLibraryList"][0]
+        action.update(counterweight="20,30", counterweight2="17,17", completionMethod="4,4",
+                      countType="3,3", selectCompletionMethod="0,0")
+        for key in ("counterweight", "counterweight2", "completionMethod", "countType", "selectCompletionMethod"):
+            broken = {"actionLibraryList": [{**action, key: ""}]}
+            with self.subTest(key=key):
+                self.assertTrue(writes.verify(sent, broken))
+
     def test_wrong_action_library_id_is_caught(self):
         body = writes.build_template("x", [ROW], unit="lb", device_type=1)
         a = body["actionLibraryList"][0]
