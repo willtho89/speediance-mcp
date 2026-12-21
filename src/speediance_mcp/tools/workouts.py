@@ -9,7 +9,7 @@ from ..library import accessory_names, summarize_exercise, variant_id
 from ..speediance.api import InvalidCoursePlan, PlanNotFound
 from ..speediance.client import Rejected
 from ..speediance.course import course_actions, group_id, read_course
-from ..speediance.writes import build_template, read_template, sets_for_kind, validate_sets, verify
+from ..speediance.writes import build_template, mode_name, read_template, sets_for_kind, validate_sets, verify
 from ._common import resolve_group
 
 MAX_NAME = 60
@@ -58,7 +58,9 @@ def list_my_workouts(app) -> dict:
 
 def get_workout(app, code: str) -> dict:
     """A template's full prescription: exercises in order, each set's reps (or seconds), weight,
-    Vita level, side and rest. Weights are in displayUnit."""
+    Vita level, side, rest and mode (standard, chain or eccentric; an unknown code stays numeric).
+    Weights are in displayUnit. Customize (-1) uses direct weights; positive presets may resolve
+    their own loads. Chain and eccentric overload amounts are not available in the template."""
     row = _row_by_code(app, code)
     detail = app.api.template(row["code"])
     if not detail:
@@ -70,6 +72,8 @@ def get_workout(app, code: str) -> dict:
         if raw:
             exercise["kind"] = summarize_exercise(raw)["kind"]
             exercise["sets"] = sets_for_kind(exercise["kind"], exercise["sets"])
+        for s in exercise["sets"]:
+            s["mode"] = mode_name(s["mode"])
     return {**workout, "displayUnit": app.api.unit}
 
 
@@ -117,7 +121,7 @@ def _resolve_specs(app, exercises) -> list[dict]:
         raw_rest = exercise.get("rest_seconds")
         rest_seconds = 60 if raw_rest is None else _as_int(raw_rest, "rest_seconds", number)
         try:
-            sets = validate_sets(item["kind"], exercise.get("sets"), rest_seconds)
+            sets = validate_sets(item["kind"], exercise.get("sets"), rest_seconds, unit=app.api.unit)
         except ValueError as exc:
             raise ToolError(f"{item['name']}: {exc}.") from None
         specs.append({"groupId": item["groupId"], "variantId": vid, "name": item["name"], "kind": item["kind"],
@@ -202,8 +206,10 @@ def create_workout(app, name: str, exercises: list[dict]) -> dict:
     """Create a custom workout template. `exercises` is an ordered list of
     {"name": "..." or "group_id": N, "sets": [...], "rest_seconds": 60}. Sets by movement kind:
     reps -> {"reps": 10, "weight": 50}; timed -> {"seconds": 45}; Vita (level) -> {"seconds": 30, "level": 12}.
-    Optional per set: "side" 1=left / 2=right (unilateral moves alternate automatically), "rest".
-    Weights are in displayUnit. The template is read back after saving; verified:false means Speediance
+    Optional per set: "side" 1=left / 2=right (unilateral moves alternate automatically), "rest", and
+    "mode": standard (default), chain or eccentric. Dial in overload on the machine.
+    Direct weights are in displayUnit and use Customize; on kg accounts use 0.5 kg steps below 10 kg
+    and whole kg from 10 to 100. The template is read back after saving; verified:false means Speediance
     stored something different — tell the user. Never program a ⊘avoided movement unless asked by name.
     The reply carries the user's hardConstraints and legacyUnreviewed facts when there are any.
     Re-check these against the workout before telling the user it's done."""
