@@ -10,7 +10,7 @@ from ..speediance.api import InvalidCoursePlan, PlanNotFound
 from ..speediance.client import Rejected
 from ..speediance.course import course_actions, group_id, read_course
 from ..speediance.writes import (
-    build_template, matches_prescription, mode_name, preserve_action, read_template, sets_for_kind,
+    build_template, matches_prescription, mode_name, preserve_action, read_template, rm_preset_for, sets_for_kind,
     stored_actions, stored_number, validate_sets, verify,
 )
 from ._common import resolve_group
@@ -51,7 +51,8 @@ def get_workout(app, code: str) -> dict:
     """A template's full prescription: exercises in order, each set's reps (or seconds), weight,
     Vita level, side, rest and mode (standard, chain or eccentric; an unknown code stays numeric).
     Weights are in displayUnit. Customize (-1) uses direct weights; positive presets may resolve
-    their own loads. Chain and eccentric overload amounts are not available in the template."""
+    their own loads; a supported RM prescription has per-set rm and the exercise's rm_preset.
+    Chain and eccentric overload amounts are not available in the template."""
     row = _row_by_code(app, code)
     detail = app.api.template(row["code"])
     if not detail:
@@ -64,6 +65,8 @@ def get_workout(app, code: str) -> dict:
             exercise["groupId"] = raw["id"]
             exercise["kind"] = summarize_exercise(raw)["kind"]
             exercise["sets"] = sets_for_kind(exercise["kind"], exercise["sets"])
+            if exercise["kind"] != "reps":
+                exercise.pop("rm_preset", None)
         for s in exercise["sets"]:
             s["mode"] = mode_name(s["mode"])
     return {**workout, "displayUnit": app.api.unit}
@@ -165,6 +168,7 @@ def _resolve_specs(app, exercises, unused: list[dict] | None = None) -> list[dic
             sets = validate_sets(item["kind"], exercise.get("sets"), rest_seconds, unit=app.api.unit,
                                  matching=bool(candidates))
             spec["sets"] = sets
+            spec["rmPreset"] = rm_preset_for(sets, exercise.get("rm_preset"))
             spec["selectCompletionMethod"] = _completion_csv(exercise.get("selectCompletionMethod"), len(sets), number)
             matches = [a for a in candidates if matches_prescription(a, spec, exercise)]
             if matches:
@@ -248,7 +252,12 @@ def create_workout(app, name: str, exercises: list[dict]) -> dict:
     Optional per exercise: "actionLibraryId" pins the variant; "selectCompletionMethod" is a CSV
     containing one completion code per set. Keep both when round-tripping get_workout.
     Direct weights are in displayUnit and use Customize; on kg accounts use 0.5 kg steps below 10 kg
-    and whole kg from 10 to 100. The template is read back after saving; verified:false means Speediance
+    and whole kg from 10 to 100. Alternatively, give a reps set an "rm" (e.g. {"reps": 6, "rm": 8})
+    on every set of the movement. An optional weight on an RM set is only a fallback; Speediance
+    computes its own load. Timed/Vita sets do not take RM. An optional "rm_preset" picks Gain Muscle
+    (1: reps 8-12/RM 9-13), Strength (5: reps 2-8/RM 4-9), or Stamina (3: reps 13-20/RM 15-20).
+    Without strength history, Speediance may use the machine minimum. The template is read back
+    after saving; verified:false means Speediance
     stored something different — tell the user. Never program a ⊘avoided movement unless asked by name.
     The reply carries the user's hardConstraints and legacyUnreviewed facts when there are any.
     Re-check these against the workout before telling the user it's done."""
