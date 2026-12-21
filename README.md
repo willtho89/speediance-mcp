@@ -289,6 +289,69 @@ is also the slot every remote sign-in through this server uses — with `phone`,
 through it signs your phone app out, the same as it would locally. Give a local copy of the server
 a different free slot if you run both.
 
+## Upgrade and run in a container
+
+For a pipx installation, stop the MCP client and run `pipx upgrade speediance-mcp`. If you installed
+from an explicit Git ref, reinstall from the desired reviewed ref. Restart the client so it picks up
+the new process and tool schemas. Back up the entire data directory shown by `speediance-mcp status`
+with the server stopped. Store the backup privately: it contains credentials and coaching data.
+The data paths and the default English names are unchanged. To localize Speediance content, run
+`speediance-mcp login --language de` (or `en`, `fr`, `es`, `it`, `ko`) with your usual region and
+client type. The saved setting takes precedence over `SPEEDIANCE_LANGUAGE`, and the system locale
+does not change it. Localized catalogs have separate caches. Existing unusable-equipment names are
+matched through stable accessory IDs; if a saved exclusion cannot be resolved, review it before
+planning. The server will not silently rewrite preferences.
+
+### Container with local stdio
+
+From a checkout, use Docker Engine and Docker Compose v2 or newer:
+
+```sh
+docker compose build
+docker compose run --rm --no-deps speediance login --region EU --unit kg
+docker compose run --rm --no-deps speediance status
+```
+
+Choose your own region, unit, and unused client type, as for a native install. The image runs as
+UID/GID `10001`, and a named volume keeps `/data` across container replacement. Don't use
+`docker compose down -v` unless you intend to delete that data. Use a fixed Compose project name
+if moving the checkout. For a bind mount, first make the directory writable by `10001:10001` with
+owner-only permissions; don't run the service as root. To migrate from a native install, stop the
+native server and copy its data into `/data`, preserving private permissions and ownership for the
+container user. Don't use the same credentials concurrently from two deployments.
+
+For a trusted local MCP client, set the command to `docker` and the arguments to
+`["compose", "-f", "/absolute/path/to/compose.yaml", "run", "--rm", "--no-deps", "-T", "speediance"]`.
+`-T` is required for JSON-RPC on stdio. This option is for a local user already authorized to use
+Docker; don't give Docker access to a networked coach just to use this option. Compose does not
+mount the Docker socket or publish any ports.
+
+For a published build, use the same commands with `SPEEDIANCE_IMAGE` set to the reviewed GHCR
+version or digest and `docker compose pull` instead of `docker compose build`. See the
+[maintainer release checks](docs/releasing.md).
+
+### Private HTTPS for a self-hosted coach
+
+Use the optional Compose override with a TLS reverse proxy already reachable by the coach and the
+user's browser on your private network. The proxy must share the Docker network `speediance-coach`
+(or set `SPEEDIANCE_COACH_NETWORK` to your existing private proxy network). Do not advertise or
+route the hostname publicly. First log in using the stdio instructions above, then start HTTP:
+
+```sh
+SPEEDIANCE_PRIVATE_URL=https://speediance.coach.example \
+  docker compose -f compose.yaml -f compose.private.yaml up -d --no-build
+```
+
+Configure the private proxy to forward the origin's routes to `http://speediance:8765`, preserving
+the original Host header and streaming responses without buffering. Rate-limit OAuth requests at
+the proxy. Set `SPEEDIANCE_COACH_REDIRECT_HOST` to the coach's exact redirect hostname if it is not
+already allowed. Use `https://speediance.coach.example/mcp` in the coach's Streamable HTTP MCP
+configuration. The coach must support this server's OAuth flow; it does not need the Docker socket,
+the data volume or a copy of the Speediance password. HTTP retains the existing OAuth requirement
+for tool calls. Keep the coach's own confirmation policy for writes; this deployment does not add
+per-tool approval or an anonymous/read-only HTTP endpoint. Test with your coach privately before
+switching it over. Hosted claude.ai cannot connect to a private-only URL.
+
 ## Tools
 
 All weights are in your account's display unit (kg or lb) — nothing is converted.
@@ -299,11 +362,14 @@ data dir; `create_workout` and `update_workout` flag any avoided exercise they w
 | Tool | What it does |
 |---|---|
 | `check_connection` | Verify the Speediance login is live |
-| `get_calendar` | A month's scheduled and completed sessions |
-| `get_session_detail` | One session's per-exercise log — sets, reps, weights; rowing pace/power; guided-cardio intervals |
+| `get_calendar` | A month's scheduled and completed sessions, with `openWith` where supported |
+| `get_session_detail` | Logged sets, reps, weights, rowing and cardio; Speediance's saved PB flags where available |
 | `get_heart_rate` | A watch-paired session's heart-rate curve and summary |
 | `get_training_stats` | Totals between two dates |
 | `get_athlete_snapshot` | Profile, coaching memory and recent sessions in one call |
+| `get_recovery` | Opt-in readiness, sleep, wellness baselines and muscle fatigue |
+| `get_readiness_trend` | Opt-in readiness and sleep trend (up to 14 days) |
+| `get_body_metrics` | Opt-in latest body and fitness metrics where synced |
 | `get_strength_profile` | Estimated 1RM per recently trained movement |
 | `get_muscle_balance` | Which muscles the recent work loaded, push:pull and upper:lower, and what's been missed |
 | `compare_sessions` | A session versus the previous one, per movement |
@@ -318,10 +384,10 @@ data dir; `create_workout` and `update_workout` flag any avoided exercise they w
 | `create_workout` | Create a workout (verified by reading it back) |
 | `update_workout` | Edit a workout in place |
 | `delete_workout` | Delete a workout |
-| `schedule_workout` | Put a workout on a day |
-| `unschedule_workout` | Take a workout off a day |
+| `schedule_workout` | Book a template by `code` or an official course by `course_code` |
+| `unschedule_workout` | Remove a template or official course booking |
 | `browse_programs` | Official program pages, week-by-week schedules and course search |
-| `get_planned_session` | Read an official course's exercises and prescribed sets without booking |
+| `get_planned_session` | Read prescribed sets without booking; explicit calendar `type` also supports booked and AI routes |
 | `get_preferences` | The coaching memory |
 | `set_preferences` | Goal, training days, session length, load anchors, owned and unusable equipment |
 | `remember_fact` | Save one curated fact: a hard/soft constraint, preference, goal or observation (max 600 characters; near-duplicates are refused; `supersedes` replaces older facts) |
@@ -337,10 +403,10 @@ data dir; `create_workout` and `update_workout` flag any avoided exercise they w
 `get_session_detail`, `get_exercise_history`, `get_athlete_snapshot`, `get_strength_profile`, `list_exercises`,
 `mark_exercise`, `list_my_workouts`, `get_workout`, `create_workout`, `update_workout`, `delete_workout`,
 `schedule_workout`, `suggest_load`, `get_preferences`, `set_preferences`, `remember_fact` and `forget_fact`.
-The other 14 are new: `get_heart_rate`, `get_training_stats`, `compare_sessions`, `get_exercise`,
+Additional tools include `get_heart_rate`, `get_training_stats`, `compare_sessions`, `get_exercise`,
 `list_accessories`, `unschedule_workout`, `browse_programs`, `list_facts`, `import_facts`,
-`get_muscle_balance`, `log_off_machine_workout`, `get_off_machine_log`, `delete_off_machine_day` and
-`get_planned_session`.
+`get_muscle_balance`, `log_off_machine_workout`, `get_off_machine_log`, `delete_off_machine_day`,
+`get_planned_session` and the three opt-in health tools.
 `set_preferences`,
 `suggest_load` and `create_workout` take simpler inputs: typed preference fields instead of one JSON blob, and
 no Dynamic Weight modes or RM presets yet. `remember_fact` and `forget_fact` differ from GM Manager's (see
@@ -352,7 +418,13 @@ number to `get_planned_session(course_id=…)`; no booking, calendar lookup or t
 Prescriptions are in exercise order, with reps or seconds when the exercise kind is known (`count` otherwise),
 weight in `displayUnit`, and rest in seconds when provided. Missing values are not replaced with defaults.
 If an old ID no longer works, search the catalog by exact `courseCode` or by title to get the current ID.
-These tools do not book courses or read AI plans; template tools are unchanged.
+Pass the calendar `type` from `openWith` to opt in to booked/AI routes. Without `type` the tool
+only reads official courses. AI response handling has been tested with fixtures, not a live AI plan.
+
+To book an official course, use `schedule_workout(date=…, course_code=…)` with its exact `courseCode`,
+only when requested. To remove it, use `unschedule_workout(date=…, course_code=…)` or `add=false`.
+Do not pass both `code` (a template) and `course_code`. Check `verified` in the course-write reply:
+it tells you whether the calendar reflected the change.
 
 For list/search pages, use `browse_programs(query="strength", offset=0, limit=50)`. The default limit is 50
 per list (range 1–100). `count` and `courseCount` are totals after filtering, not page lengths. Repeat the
@@ -362,8 +434,17 @@ Counts use fresh summary pages, not individual course details;
 the calls report an error rather than a partial count if upstream pagination stalls or reaches its safety limit.
 Schedules are not paginated. Read-only catalog calls do not automatically sign in again if the login expires.
 
-The interim catalog adapts the read portions of [pookey's program work (upstream #3)](https://github.com/labatt/speediance-mcp/pull/3)
-and [official course detail (upstream #6)](https://github.com/labatt/speediance-mcp/pull/6).
+The catalog and calendar integrate [Ian P. Christian's course work (#3)](https://github.com/labatt/speediance-mcp/pull/3)
+and [planned sessions (#6)](https://github.com/labatt/speediance-mcp/pull/6).
+
+**Optional health data and PB flags:** Health is read only when `get_recovery`, `get_readiness_trend`,
+or `get_body_metrics` is explicitly called; `get_athlete_snapshot` does not fetch it. Empty feeds have
+no available data, and an error means unknown, not normal. Speediance's saved-session `personalBests`
+appear only when the corresponding flags were provided. They are not current all-time records or the
+server's own estimates; chain-mode loads can affect weight and volume flags. Credit: Ian's
+[health (#1)](https://github.com/labatt/speediance-mcp/pull/1), [PB (#4)](https://github.com/labatt/speediance-mcp/pull/4)
+and [language (#8)](https://github.com/labatt/speediance-mcp/pull/8) contributions, and
+[DGollings' Barbell/Barbell Bar alias](https://github.com/DGollings/speediance-mcp/commit/5da53f76ed9afbbd5e1ac440f411bfcedb52ed4a).
 
 **Coaching facts** are curated rather than free text. Each fact has a `kind` — a `constraint` (with `severity`
 `hard` or `soft`), a `preference`, a `goal` or an `observation` — and a `category` (`injury`, `equipment`,
