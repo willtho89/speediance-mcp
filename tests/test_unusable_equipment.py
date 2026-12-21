@@ -8,10 +8,14 @@ owned-equipment filter.
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
+
+from mcp.server.mcpserver.exceptions import ToolError
 
 from speediance_mcp.library import filter_exercises
 from speediance_mcp.tools import exercises as exercise_tools
-from tests.helpers import make_app
+from tests import fixtures as fx
+from tests.helpers import CREDS, make_app
 
 
 def item(group_id, name, equipment):
@@ -46,6 +50,41 @@ class TestFilter(unittest.TestCase):
 
 
 class TestPreference(unittest.TestCase):
+    def localized_app(self):
+        routes = fx.standard_routes()
+
+        def accessories(request):
+            return [{"id": 1, "name": "Flachbank" if request.headers["Accept-Language"] == "de" else "Flat Bench"},
+                    {"id": 5, "name": "Handles"}]
+
+        routes[("GET", "/api/app/accessories/list")] = accessories
+        routes[("GET", "/api/app/actionLibraryGroup/list")] = [
+            {"id": 321, "title": "Bankdrücken", "accessories": "1"},
+            {"id": 322, "title": "Stehender Zug", "accessories": "5"},
+        ]
+        app, fake = make_app(self, routes, creds=replace(CREDS, language="de"))
+        return app, fake
+
+    def test_localized_catalog_uses_stable_ids_for_saved_unusable_equipment(self):
+        app, fake = self.localized_app()
+        app.memory.set_preferences(owned_equipment=["Flat Bench", "Handles"], unusable_equipment=["Flat Bench"])
+        rows = exercise_tools.list_exercises(app, owned_only=True)["exercises"]
+        self.assertEqual([r["groupId"] for r in rows], [322])
+        accessories = {r["name"]: r for r in exercise_tools.list_accessories(app)["accessories"]}
+        self.assertFalse(accessories["Flachbank"]["usable"])
+        self.assertTrue(accessories["Flachbank"]["owned"])
+        self.assertEqual(app.memory.preferences()["unusable_equipment"], ["Flat Bench"])
+        self.assertEqual([r.headers["Accept-Language"] for r in fake.calls("GET", "/api/app/accessories/list")],
+                         ["de", "en"])
+
+    def test_unmatched_exclusions_raise_instead_of_showing_unsuitable_gear(self):
+        app, _ = self.localized_app()
+        app.memory.set_preferences(unusable_equipment=["Banco plano"])
+        for tool in (exercise_tools.list_exercises, exercise_tools.list_accessories):
+            with self.subTest(tool=tool.__name__), self.assertRaisesRegex(ToolError, "Banco plano.*--language en"):
+                tool(app)
+        self.assertEqual(app.memory.preferences()["unusable_equipment"], ["Banco plano"])
+
     def test_it_round_trips_and_defaults_to_empty(self):
         app, _ = make_app(self)
         self.assertEqual(app.memory.preferences()["unusable_equipment"], [])

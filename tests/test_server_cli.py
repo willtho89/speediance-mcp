@@ -150,6 +150,21 @@ class TestCLI(unittest.TestCase):
         _, out, _ = self.run_cli("status")
         self.assertIn("nano", out)
 
+    def test_explicit_language_is_used_from_first_login_and_kept_on_repeat(self):
+        routes = fx.standard_routes()
+        routes[("POST", "/api/app/v2/login/verifyIdentity")] = {"isExist": True, "hasPwd": True}
+        routes[("POST", "/api/app/v2/login/byPass")] = {"token": "new-token", "appUserId": 1001, "unit": 1}
+        factory, fake = self.fake_client_factory(routes)
+        with mock.patch.object(cli, "_make_client", factory), mock.patch("getpass.getpass", return_value="pw"):
+            for args in (("--language", "de"), ()):
+                result, _, errors = self.run_cli("login", "--email", "athlete@example.com", *args)
+                self.assertEqual(result, 0, errors)
+                self.assertEqual(load_credentials(self.home).language, "de")
+            self.assertTrue(all(r.headers["Accept-Language"] == "de" for r in fake.requests))
+            result, _, errors = self.run_cli("login", "--email", "another@example.com")
+            self.assertEqual(result, 0, errors)
+            self.assertEqual(fake.requests[-1].headers["Accept-Language"], "en")
+
     def test_login_rejects_unknown_client_type(self):
         with self.assertRaises(SystemExit):
             self.run_cli("login", "--email", "a@b.c", "--client-type", "hardware2")

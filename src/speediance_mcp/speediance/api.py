@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from .client import NotFound, Rejected, SpeedianceClient, SpeedianceError, WrongNamespace
+from .client import DEFAULT_LANGUAGE, NotFound, Rejected, SpeedianceClient, SpeedianceError, WrongNamespace, resolve_language
 from .routes import FREE_INTERVALS_ROUTE, SUMMARY_ROUTES, detail_path, routes_to_try
 
 HISTORY_START = "2020-01-01"
@@ -51,7 +51,7 @@ class SpeedianceAPI:
         self._today = today or dt.date.today
         self._clock = clock
         self._history_cache: tuple[float, dict[int, dict]] | None = None
-        self._accessories: list[dict] | None = None
+        self._accessories: dict[str, list[dict]] = {}
         self._lock = threading.Lock()
         self._library_lock = threading.Lock()
 
@@ -214,21 +214,30 @@ class SpeedianceAPI:
             "status": status, "deviceType": self.device_type, "thatDay": date, "courseCode": code})
 
     # --- exercise library ----------------------------------------------------
-    def accessories(self) -> list[dict]:
-        if self._accessories is None:
-            self._accessories = self.client.get("/api/app/accessories/list") or []
-        return self._accessories
+    def accessories(self, *, language: str | None = None) -> list[dict]:
+        language = self.client.language if language is None else resolve_language(language)
+        if language not in self._accessories:
+            data = self.client.get("/api/app/accessories/list", language=language)
+            if data is not None and not isinstance(data, list):
+                raise SpeedianceError("Speediance returned an invalid accessories catalog.")
+            self._accessories[language] = [row for row in data or [] if isinstance(row, dict)]
+        return self._accessories[language]
 
     def exercise(self, group_id) -> dict:
         return self.client.get(f"/api/app/actionLibraryGroup/{int(group_id)}", params={"isDisplay": 1}) or {}
 
-    def exercise_batch(self, ids) -> list[dict]:
-        rows = self.client.get("/api/app/actionLibraryGroup/list", params=[("ids", int(i)) for i in ids]) or []
+    def exercise_batch(self, ids, *, language: str | None = None) -> list[dict]:
+        rows = self.client.get("/api/app/actionLibraryGroup/list", params=[("ids", int(i)) for i in ids],
+                               language=language) or []
         return [r for r in rows if isinstance(r, dict)]
 
-    def library(self, force: bool = False) -> list[dict]:
+    def library(self, force: bool = False, *, language: str | None = None) -> list[dict]:
         """The raw exercise catalog, cached on disk for 24 hours (~1,000 movements)."""
-        path = self.cache_dir / f"library-{self.client.region}-{self.device_type}.json"
+        language = self.client.language if language is None else resolve_language(language)
+        # Keep the existing English cache; pin the language for every page even after a credential reload.
+        suffix = "" if language == DEFAULT_LANGUAGE else f"-{language}"
+        device = self.device_type
+        path = self.cache_dir / f"library-{self.client.region}-{device}{suffix}.json"
         if not force:
             cached = self._cached_library(path)
             if cached is not None:
@@ -239,7 +248,7 @@ class SpeedianceAPI:
                 cached = self._cached_library(path)
                 if cached is not None:
                     return cached
-            items = self._fetch_library()
+            items = self._fetch_library(device, language)
             try:
                 path.write_text(json.dumps({"fetched_at": self._clock(), "items": items}), encoding="utf-8")
             except OSError:
@@ -255,14 +264,13 @@ class SpeedianceAPI:
             pass
         return None
 
-    def _fetch_library(self) -> list[dict]:
-        device = self.device_type
-        tabs = self.client.get("/api/app/actionLibraryTab/list", params={"deviceType": device}) or []
+    def _fetch_library(self, device: int, language: str) -> list[dict]:
+        tabs = self.client.get("/api/app/actionLibraryTab/list", params={"deviceType": device}, language=language) or []
         order: list[int] = []
         tab_of: dict[int, str] = {}
         for tab in tabs:
             groups = self.client.get("/api/app/actionLibraryGroup/trainingPartGroup",
-                                     params={"tabId": tab["id"], "deviceTypeList": device}) or []
+                                     params={"tabId": tab["id"], "deviceTypeList": device}, language=language) or []
             for group in groups:
                 for action in group.get("actionLibraryGroupList") or []:
                     gid = action.get("id")
@@ -271,7 +279,7 @@ class SpeedianceAPI:
                         order.append(gid)
         items: list[dict] = []
         for start in range(0, len(order), LIBRARY_BATCH):
-            for raw in self.exercise_batch(order[start:start + LIBRARY_BATCH]):
+            for raw in self.exercise_batch(order[start:start + LIBRARY_BATCH], language=language):
                 raw.setdefault("tabName", tab_of.get(raw.get("id"), ""))
                 items.append(raw)
         return items

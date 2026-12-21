@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import unittest
+from unittest import mock
 
 from speediance_mcp.speediance.client import (
     AuthExpired, LoginFailed, NotFound, Rejected, ServerError, SpeedianceClient, WrongNamespace,
@@ -14,6 +15,26 @@ BYPASS = "/api/app/v2/login/byPass"
 
 
 class TestClient(unittest.TestCase):
+    def test_explicit_environment_language_does_not_follow_the_system_locale(self):
+        client, fake, _ = self.make({("GET", PROFILE): {}})
+        with mock.patch.dict("os.environ", {"LC_ALL": "de_DE.UTF-8", "LANG": "de_DE.UTF-8"}, clear=True):
+            client.get(PROFILE)
+        with mock.patch.dict("os.environ", {"SPEEDIANCE_LANGUAGE": "de-DE"}, clear=True):
+            client.get(PROFILE)
+        self.assertEqual([r.headers["Accept-Language"] for r in fake.requests], ["en", "de"])
+
+    def test_automatic_relogin_keeps_explicit_language(self):
+        def profile(req):
+            return api_error(91, "Login expired") if req.headers["Token"] == CREDS.token else {"ok": True}
+
+        client, fake, saved = self.make({("GET", PROFILE): profile, ("POST", VERIFY): {},
+            ("POST", BYPASS): {"token": "updated", "appUserId": 1001}},
+            dataclasses.replace(CREDS, language="fr", password="synthetic-test"))
+        with mock.patch.dict("os.environ", {"SPEEDIANCE_LANGUAGE": "de"}):
+            self.assertEqual(client.get(PROFILE), {"ok": True})
+        self.assertEqual([r.headers["Accept-Language"] for r in fake.requests], ["fr"] * 4)
+        self.assertEqual(saved[0].language, "fr")
+
     def make(self, routes, creds=CREDS, **kw):
         fake = FakeSpeediance(routes)
         saved = []

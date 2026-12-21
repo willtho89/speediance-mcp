@@ -7,6 +7,7 @@ without notice.
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 from datetime import datetime, timedelta
@@ -39,6 +40,8 @@ CLIENT_TYPES = {
     "bike":        ("BIKE", "1"),               # Speediance bike
 }
 DEFAULT_CLIENT_TYPE = "bike"
+SUPPORTED_LANGUAGES = ("en", "de", "fr", "es", "it", "ko")
+DEFAULT_LANGUAGE = "en"
 # Re-logging in when displaced (code 90) is only safe on a slot no device of the user's needs;
 # on the phone's or the machine's slot it would sign that device out again, back and forth.
 RELOGIN_ON_DISPLACEMENT = {"nano", "bike"}
@@ -81,6 +84,13 @@ class Rejected(SpeedianceError):
         self.api_message = message
 
 
+def resolve_language(preferred: str | None = None) -> str:
+    """Use a bare supported tag, never infer it from the host's locale."""
+    raw = preferred or os.environ.get("SPEEDIANCE_LANGUAGE") or DEFAULT_LANGUAGE
+    bare = re.split(r"[-_.@]", raw.strip(), maxsplit=1)[0].lower() if isinstance(raw, str) else ""
+    return bare if bare in SUPPORTED_LANGUAGES else DEFAULT_LANGUAGE
+
+
 def _tz_headers() -> dict[str, str]:
     now = datetime.now().astimezone()
     offset = now.utcoffset() or timedelta(0)
@@ -116,6 +126,10 @@ class SpeedianceClient:
         self._on_credentials = on_credentials
         self._reload_credentials = reload_credentials
 
+    @property
+    def language(self) -> str:
+        return resolve_language(self.creds.language if self.creds else None)
+
     def _throttle(self) -> None:
         with self._throttle_lock:
             now = self._clock()
@@ -126,7 +140,7 @@ class SpeedianceClient:
                     now = self._clock()
             self._last = now
 
-    def _headers(self, auth: bool, login_as: str | None = None) -> dict[str, str]:
+    def _headers(self, auth: bool, login_as: str | None = None, language: str | None = None) -> dict[str, str]:
         app_type, version_code = CLIENT_TYPES[login_as] if login_as else ("SOFTWARE", VERSION_CODE)
         headers = {
             "Timestamp": str(int(time.time() * 1000)),
@@ -135,7 +149,7 @@ class SpeedianceClient:
             "Content-Type": "application/json",
             "User-Agent": USER_AGENT,
             "App_type": app_type,
-            "Accept-Language": "en",
+            "Accept-Language": resolve_language(language) if language is not None else self.language,
             **_tz_headers(),
         }
         if auth and self.creds:
@@ -144,14 +158,15 @@ class SpeedianceClient:
         return headers
 
     def request(self, method: str, path: str, *, params=None, json=None, auth: bool = True,
-                _retry: bool = True, _login_as: str | None = None,
+                _retry: bool = True, _login_as: str | None = None, language: str | None = None,
                 allow_password_relogin: bool = True) -> Any:
         if auth and not self.creds:
             raise AuthExpired("Not logged in to Speediance.")
         self._throttle()
         sent_token = self.creds.token if auth and self.creds else None
         try:
-            resp = self._http.request(method, path, params=params, json=json, headers=self._headers(auth, _login_as))
+            resp = self._http.request(method, path, params=params, json=json,
+                                      headers=self._headers(auth, _login_as, language))
         except httpx2.TransportError as exc:
             raise SpeedianceError(f"Could not reach Speediance: {exc}") from exc
         if resp.status_code == 404:
@@ -168,14 +183,14 @@ class SpeedianceClient:
         if resp.status_code == 401 or code in AUTH_CODES:
             if auth and _retry and self._relogin(sent_token, allow_password=allow_password_relogin):
                 return self.request(method, path, params=params, json=json, auth=auth, _retry=False,
-                                    allow_password_relogin=allow_password_relogin)
+                                    allow_password_relogin=allow_password_relogin, language=language)
             raise AuthExpired(message or "Speediance login expired.")
         if code == DISPLACED_CODE and auth:
             client_type = self.creds.client_type if self.creds else DEFAULT_CLIENT_TYPE
             if (_retry and self._relogin(sent_token, allow_password=allow_password_relogin
                                          and client_type in RELOGIN_ON_DISPLACEMENT)):
                 return self.request(method, path, params=params, json=json, auth=auth, _retry=False,
-                                    allow_password_relogin=allow_password_relogin)
+                                    allow_password_relogin=allow_password_relogin, language=language)
             raise AuthExpired(f"Speediance was signed in elsewhere with the same client type ({client_type}), "
                               "which ended this session.")
         if code not in (None, 0):
@@ -184,8 +199,8 @@ class SpeedianceClient:
             raise Rejected(code, message)
         return body.get("data") if is_dict else body
 
-    def get(self, path: str, params=None) -> Any:
-        return self.request("GET", path, params=params)
+    def get(self, path: str, params=None, *, language: str | None = None) -> Any:
+        return self.request("GET", path, params=params, language=language)
 
     def post(self, path: str, json: Any) -> Any:
         return self.request("POST", path, json=json)
@@ -225,13 +240,19 @@ class SpeedianceClient:
             return True
 
     def login(self, email: str, password: str, *, remember: bool = False, device_type: int = 1,
-              client_type: str | None = None, unit: str | None = None) -> Credentials:
+              client_type: str | None = None, unit: str | None = None,
+              language: str | None = None) -> Credentials:
         client_type = client_type or DEFAULT_CLIENT_TYPE
         if client_type not in CLIENT_TYPES:
             raise ValueError(f"client_type must be one of {', '.join(CLIENT_TYPES)}")
+        if language is None and self.creds and email.lower() == self.creds.email.lower():
+            language = self.creds.language
+        saved_language = resolve_language(language) if language else None
+        header_language = resolve_language(saved_language)
         try:
             verify = self.request("POST", "/api/app/v2/login/verifyIdentity",
-                                  json={"type": 2, "userIdentity": email}, auth=False, _login_as=client_type)
+                                  json={"type": 2, "userIdentity": email}, auth=False, _login_as=client_type,
+                                  language=header_language)
             if isinstance(verify, dict):
                 if verify.get("isExist") is False:
                     raise LoginFailed("No Speediance account uses that email. Register in the Speediance app first.")
@@ -239,7 +260,7 @@ class SpeedianceClient:
                     raise LoginFailed("That account has no password yet. Set one in the Speediance app first.")
             data = self.request("POST", "/api/app/v2/login/byPass",
                                 json={"userIdentity": email, "password": password, "type": 2}, auth=False,
-                                _login_as=client_type)
+                                _login_as=client_type, language=header_language)
         except Rejected as exc:
             raise LoginFailed(exc.api_message or "Login was rejected.") from exc
         except AuthExpired as exc:
@@ -260,6 +281,7 @@ class SpeedianceClient:
             email=email, token=data["token"], user_id=str(data["appUserId"]),
             unit=unit_value, region=self.region,
             device_type=device_type, password=password if remember else None, client_type=client_type,
+            language=saved_language,
         )
         if self._on_credentials:
             self._on_credentials(self.creds)
