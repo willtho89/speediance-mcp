@@ -30,6 +30,11 @@ ITEMS = [item(1, "Flat Bench Press", ["Flat Bench", "Barbell"]),
 
 
 class TestFilter(unittest.TestCase):
+    def test_barbell_catalog_alias_is_the_same_owned_and_unusable_gear(self):
+        rows = filter_exercises(ITEMS, owned=["Flat Bench", "Barbell Bar"], owned_only=True)
+        self.assertEqual([r["groupId"] for r in rows], [1])
+        self.assertEqual([r["groupId"] for r in filter_exercises(ITEMS, unusable=["Barbell Bar"])], [2])
+
     def test_unusable_equipment_hides_a_movement_even_when_it_is_owned(self):
         rows = filter_exercises(ITEMS, owned=["Flat Bench", "Barbell", "Handles", "Incline Bench"],
                                 owned_only=True, unusable=["Flat Bench"])
@@ -50,16 +55,18 @@ class TestFilter(unittest.TestCase):
 
 
 class TestPreference(unittest.TestCase):
-    def localized_app(self):
+    def localized_app(self, extra_gear=(), bench_equipment="1"):
         routes = fx.standard_routes()
 
         def accessories(request):
-            return [{"id": 1, "name": "Flachbank" if request.headers["Accept-Language"] == "de" else "Flat Bench"},
-                    {"id": 5, "name": "Handles"}]
+            language = request.headers["Accept-Language"]
+            return [{"id": 1, "name": "Flachbank" if language == "de" else "Flat Bench"},
+                    {"id": 5, "name": "Handles"}, *({"id": gid, "name": de if language == "de" else en}
+                                                    for gid, en, de in extra_gear)]
 
         routes[("GET", "/api/app/accessories/list")] = accessories
         routes[("GET", "/api/app/actionLibraryGroup/list")] = [
-            {"id": 321, "title": "Bankdrücken", "accessories": "1"},
+            {"id": 321, "title": "Bankdrücken", "accessories": bench_equipment},
             {"id": 322, "title": "Stehender Zug", "accessories": "5"},
         ]
         app, fake = make_app(self, routes, creds=replace(CREDS, language="de"))
@@ -84,6 +91,16 @@ class TestPreference(unittest.TestCase):
             with self.subTest(tool=tool.__name__), self.assertRaisesRegex(ToolError, "Banco plano.*--language en"):
                 tool(app)
         self.assertEqual(app.memory.preferences()["unusable_equipment"], ["Banco plano"])
+
+    def test_localized_duplicate_barbell_name_resolves_to_exercise_id(self):
+        app, _ = self.localized_app([(4, "Barbell", "Langhantel"),
+                                    (882629568921600, "Barbell Bar", "Langhantelstange")], "1,4")
+        app.memory.set_preferences(unusable_equipment=["Langhantelstange"])
+        rows = exercise_tools.list_exercises(app)["exercises"]
+        self.assertEqual([r["groupId"] for r in rows], [322])
+        catalog = {row["name"]: row for row in exercise_tools.list_accessories(app)["accessories"]}
+        self.assertFalse(catalog["Langhantel"]["usable"])
+        self.assertFalse(catalog["Langhantelstange"]["usable"])
 
     def test_it_round_trips_and_defaults_to_empty(self):
         app, _ = make_app(self)

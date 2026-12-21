@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from mcp.server.mcpserver.exceptions import ToolError
 
-from ..library import accessory_names, filter_exercises, summarize_exercise
+from ..library import accessory_names, equipment_key, filter_exercises, summarize_exercise
 from ..speediance.client import DEFAULT_LANGUAGE, AuthExpired, NotFound, SpeedianceError
 from ._common import AmbiguousExercise, library_items, resolve_group
 
@@ -12,30 +12,32 @@ LIST_FIELDS = ("groupId", "name", "category", "bodyParts", "muscles", "equipment
 
 def _equipment_preferences(app, language: str, preferences: dict) -> tuple[set[int], set[int]]:
     """Resolve localized and legacy English equipment names to the catalog's stable IDs."""
-    aliases: dict[str, set[int]] = {}
     try:
-        for lang in (language, DEFAULT_LANGUAGE):
-            for gear_id, name in accessory_names(app.api.accessories(language=lang)).items():
-                if gear_id > 0 and name:
-                    aliases.setdefault(_equipment_key(name), set()).add(gear_id)
+        local = accessory_names(app.api.accessories(language=language))
+        english = accessory_names(app.api.accessories(language=DEFAULT_LANGUAGE))
     except AuthExpired:
         raise
     except SpeedianceError as exc:
         raise ToolError("Could not check saved equipment against the localized catalog. Retry, or run "
                         "`speediance-mcp login --language en` and review the saved preferences.") from exc
 
+    english_ids: dict[str, set[int]] = {}
+    for gear_id, name in english.items():
+        if gear_id > 0 and name:
+            english_ids.setdefault(equipment_key(name), set()).add(gear_id)
+    aliases = {key: ids.copy() for key, ids in english_ids.items()}
+    for gear_id, name in local.items():
+        if gear_id > 0 and name:
+            aliases.setdefault(equipment_key(name), set()).update(
+                english_ids.get(equipment_key(english.get(gear_id, "")), {gear_id}))
     unusable_names = preferences["unusable_equipment"]
-    missing = [name for name in unusable_names if _equipment_key(name) not in aliases]
+    missing = [name for name in unusable_names if equipment_key(name) not in aliases]
     if missing:
         raise ToolError(f"Cannot safely resolve unusable equipment: {', '.join(missing)}. "
                         "Run `speediance-mcp login --language en` and review the saved equipment names, "
                         "or correct `unusable_equipment` with set_preferences after confirming the gear.")
-    return ({gear_id for name in preferences["owned_equipment"] for gear_id in aliases.get(_equipment_key(name), ())},
-            {gear_id for name in unusable_names for gear_id in aliases[_equipment_key(name)]})
-
-
-def _equipment_key(name: str) -> str:
-    return " ".join(name.lower().split())
+    return ({gear_id for name in preferences["owned_equipment"] for gear_id in aliases.get(equipment_key(name), ())},
+            {gear_id for name in unusable_names for gear_id in aliases[equipment_key(name)]})
 
 
 def list_exercises(app, query: str = "", muscle: str = "", category: str = "", equipment: str = "",
@@ -110,8 +112,8 @@ def list_accessories(app) -> dict:
     """Speediance's accessory catalog (bars, handles, rope, benches, AeroRow...), deduplicated by name,
     each flagged `owned` and `usable`. Save what the user owns with set_preferences(owned_equipment=[names])."""
     preferences = app.memory.preferences()
-    owned = {o.lower() for o in preferences["owned_equipment"]}
-    unusable = {u.lower() for u in preferences["unusable_equipment"]}
+    owned = {equipment_key(o) for o in preferences["owned_equipment"]}
+    unusable = {equipment_key(u) for u in preferences["unusable_equipment"]}
     language = app.api.client.language
     localized = language != DEFAULT_LANGUAGE and bool(owned or unusable)
     if localized:
@@ -127,8 +129,9 @@ def list_accessories(app) -> dict:
     rows = []
     for name, entry in sorted(by_name.items()):
         ids = accessory_names([{"id": gear_id, "name": name} for gear_id in entry["ids"]]) if localized else {}
-        rows.append({**entry, "owned": name in owned or (localized and bool(owned_ids.intersection(ids))),
-                     "usable": name not in unusable and not (localized and unusable_ids.intersection(ids))})
+        key = equipment_key(name)
+        rows.append({**entry, "owned": key in owned or (localized and bool(owned_ids.intersection(ids))),
+                     "usable": key not in unusable and not (localized and unusable_ids.intersection(ids))})
     return {"accessories": rows,
             "hint": "Save owned items with set_preferences(owned_equipment=[names]); "
                     "list_exercises(owned_only=true) then hides moves needing anything else. "
