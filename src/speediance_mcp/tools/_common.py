@@ -83,9 +83,10 @@ class AmbiguousExercise(ToolError):
         super().__init__(f"'{name}' matches several exercises: {listing}. Call again with the group_id you mean.")
 
 
-def library_items(app) -> list[dict]:
-    names = accessory_names(app.api.accessories())
-    return [summarize_exercise(raw, names) for raw in app.api.library()]
+def library_items(app, *, language: str | None = None) -> list[dict]:
+    language = app.api.client.language if language is None else language
+    names = accessory_names(app.api.accessories(language=language))
+    return [summarize_exercise(raw, names) for raw in app.api.library(language=language)]
 
 
 def resolve_group(app, exercise: str = "", group_id: int = 0) -> dict:

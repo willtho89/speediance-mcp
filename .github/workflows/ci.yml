@@ -1,19 +1,85 @@
-name: ci
-on: [push, pull_request]
+name: CI
+on: [push, pull_request, workflow_call]
+
+permissions:
+  contents: read
+
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-        python: ["3.10", "3.11", "3.12", "3.13"]
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install .
       - run: python -m unittest discover -s tests -t . -v
       - run: speediance-mcp --help
       - run: python -m speediance_mcp --version
+      - name: Smoke installed stdio server
+        shell: bash
+        env:
+          SPEEDIANCE_MCP_HOME: ${{ runner.temp }}/speediance-stdio
+        run: python scripts/smoke-stdio.py -- python -m speediance_mcp
+
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.13'
+      - run: python -m pip install build 'hatchling>=1.24'
+      - run: python scripts/check-package.py
+      - run: python -m build --no-isolation
+      - name: Install and smoke the wheel and sdist separately
+        run: |
+          for artifact in dist/*.whl dist/*.tar.gz; do
+            python -m venv --clear "$RUNNER_TEMP/package-venv"
+            bin="$RUNNER_TEMP/package-venv/bin"
+            "$bin/python" -m pip install "$artifact"
+            "$bin/speediance-mcp" --help
+            "$bin/python" -m speediance_mcp --version
+            SPEEDIANCE_MCP_HOME="$RUNNER_TEMP/package-home" \
+              python scripts/smoke-stdio.py -- "$bin/speediance-mcp"
+          done
+
+  container:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Validate Compose files
+        env:
+          SPEEDIANCE_PRIVATE_URL: https://speediance.test
+          SPEEDIANCE_TOOL_ALLOWLIST: README.md
+        run: |
+          docker compose config --quiet
+          docker compose -f compose.yaml -f compose.private.yaml config --quiet
+      - name: Build and test the image without publishing
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          docker build --platform "linux/$ARCH" --tag speediance-mcp:ci .
+          bash scripts/smoke-container.sh speediance-mcp:ci

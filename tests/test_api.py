@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from speediance_mcp.speediance import routes
@@ -29,6 +30,25 @@ class TestRoutes(unittest.TestCase):
 
 
 class TestAPI(unittest.TestCase):
+    def test_library_cache_never_reuses_a_different_language(self):
+        resource = "/api/app/actionLibraryGroup/list"
+
+        def movements(req):
+            return [{"id": 321, "title": "Rudern" if req.headers["Accept-Language"] == "de" else "Row"}]
+
+        api, fake, home = self.make({("GET", resource): movements})
+        english = api.library()
+        self.assertEqual(english[0]["title"], "Row")
+        api.client.creds = replace(CREDS, language="de")
+        self.assertEqual(api.library()[0]["title"], "Rudern")
+        count = len(fake.requests)
+        self.assertEqual(api.library()[0]["title"], "Rudern")
+        api.client.creds = replace(CREDS, language="en")
+        self.assertEqual(api.library(), english)
+        self.assertEqual(len(fake.requests), count)
+        self.assertEqual({p.name for p in home.glob("library-*")},
+                         {"library-Global-1.json", "library-Global-1-de.json"})
+
     def make(self, route_overrides=None, clock=None):
         table = fx.standard_routes()
         table.update(route_overrides or {})

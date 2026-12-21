@@ -1,4 +1,4 @@
-"""The MCP server: 28 tools over one Speediance account."""
+"""The MCP server over one Speediance account."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import typing
 from mcp.server.mcpserver import MCPServer
 
 from . import __version__
-from .tools import (account, calendar, coaching, exercises, memory_tools, offmachine, sessions,
+from .tools import (account, calendar, coaching, exercises, health, memory_tools, offmachine, sessions,
                     workouts)
 from .tools.errors import translate
 
@@ -55,6 +55,10 @@ EXERCISE MARKS — ★preferred and ⊘avoided movements:
 TEMPLATES — accounts hold a limited number of custom workouts. Prefer update_workout over creating new
 ones, and never delete a template to make room without asking. After create/update, check `verified`.
 
+OFFICIAL COURSES — browse_programs lists programs and can search course titles and categories. Use a
+program's schedule or course search results to get the current numeric courseId for get_planned_session.
+No booking is needed. The stable courseCode is not the numeric ID or a custom template code.
+
 OFF-MACHINE TRAINING — work done away from the Gym Monster (hotel gyms, free weights, travel):
 - When the user describes training that did NOT happen on the machine, record it with
   log_off_machine_workout. Speediance's own manual entry (which they add in the app) already makes the
@@ -75,10 +79,11 @@ TOOLS = (
     sessions.get_calendar, sessions.get_session_detail, sessions.get_heart_rate, sessions.get_training_stats,
     coaching.get_athlete_snapshot, coaching.get_strength_profile, coaching.compare_sessions, coaching.suggest_load,
     coaching.get_muscle_balance,
+    health.get_recovery, health.get_readiness_trend, health.get_body_metrics,
     exercises.list_exercises, exercises.get_exercise, exercises.mark_exercise, exercises.list_accessories,
     exercises.get_exercise_history,
     workouts.list_my_workouts, workouts.get_workout, workouts.create_workout, workouts.update_workout,
-    workouts.delete_workout,
+    workouts.delete_workout, workouts.get_planned_session,
     calendar.schedule_workout, calendar.unschedule_workout, calendar.browse_programs,
     memory_tools.get_preferences, memory_tools.set_preferences, memory_tools.remember_fact, memory_tools.forget_fact,
     memory_tools.list_facts, memory_tools.import_facts,
@@ -109,10 +114,15 @@ def bind(fn, app):
     return wrapper
 
 
-def build_server(app, **mcp_kwargs) -> MCPServer:
+def build_server(app, *, allowed_tools=None, **mcp_kwargs) -> MCPServer:
     # Keep per-request URLs (and their query strings) out of the MCP client's logs.
     logging.getLogger("httpx2").setLevel(logging.WARNING)
-    server = MCPServer(name="speediance", instructions=INSTRUCTIONS, version=__version__, **mcp_kwargs)
+    selected = None if allowed_tools is None else frozenset(allowed_tools)
+    if selected is not None and (not selected or selected - {fn.__name__ for fn in TOOLS}):
+        raise ValueError("Tool allowlist must contain at least one tool and only supported tool names.")
+    instructions = INSTRUCTIONS if selected is None else "Only use the Speediance tools exposed by this instance."
+    server = MCPServer(name="speediance", instructions=instructions, version=__version__, **mcp_kwargs)
     for fn in TOOLS:
-        server.tool()(bind(fn, app))
+        if selected is None or fn.__name__ in selected:
+            server.tool()(bind(fn, app))
     return server

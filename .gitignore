@@ -7,6 +7,11 @@ dist/
 credentials.json
 *.db
 *.db-journal
+*.db-wal
+*.db-shm
+*.sqlite*
+*.db3*
+/data/
 library-*.json
 *.log
 .env

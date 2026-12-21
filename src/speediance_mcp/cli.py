@@ -5,12 +5,14 @@ from __future__ import annotations
 import argparse
 import getpass
 import sys
+from pathlib import Path
 
 from . import __version__
 from .config import clear_credentials, load_credentials, save_credentials
 from .paths import data_dir
 from .speediance.api import SpeedianceAPI
-from .speediance.client import CLIENT_TYPES, DEFAULT_CLIENT_TYPE, SpeedianceClient, SpeedianceError
+from .speediance.client import (CLIENT_TYPES, DEFAULT_CLIENT_TYPE, SUPPORTED_LANGUAGES,
+                                SpeedianceClient, SpeedianceError, resolve_language)
 
 
 def _make_client(creds, region):
@@ -30,6 +32,8 @@ def _parser() -> argparse.ArgumentParser:
     serve.add_argument("--public-url", help="The https:// address clients reach this server at (required with --http).")
     serve.add_argument("--host", default="127.0.0.1", help="Address to listen on (default 127.0.0.1).")
     serve.add_argument("--port", type=int, default=8765, help="Port to listen on (default 8765).")
+    serve.add_argument("--tool-allowlist", type=Path, metavar="FILE",
+                       help="Expose only these tools (one exact tool name per line).")
     serve.add_argument("--allow-redirect-host", action="append", dest="allow_redirect_host", metavar="HOST",
                        help="Also allow OAuth clients that redirect to HOST (claude.ai, claude.com, localhost "
                             "and 127.0.0.1 are always allowed).")
@@ -43,6 +47,8 @@ def _parser() -> argparse.ArgumentParser:
     login.add_argument("--client-type", choices=list(CLIENT_TYPES), default=DEFAULT_CLIENT_TYPE,
                        help="Which Speediance session slot to sign in with (default: bike). Speediance allows one "
                             "session per slot, so pick one no device of yours uses — see the README.")
+    login.add_argument("--language", choices=SUPPORTED_LANGUAGES,
+                       help="Language for Speediance content (default: English unless SPEEDIANCE_LANGUAGE is set).")
     remember = login.add_mutually_exclusive_group()
     remember.add_argument("--remember", dest="remember", action="store_true", default=True,
                           help="Store the password so expired sessions renew silently (the default).")
@@ -70,9 +76,25 @@ def main(argv=None) -> int:
 
 def _serve(args) -> int:
     from .tools.context import App
+    allowlist = getattr(args, "tool_allowlist", None)
+    try:
+        allowed_tools = ([line.strip() for line in allowlist.read_text(encoding="utf-8").splitlines()
+                          if line.strip() and not line.lstrip().startswith("#")] if allowlist else None)
+    except (OSError, UnicodeError):
+        print("Could not read the UTF-8 tool allowlist.", file=sys.stderr)
+        return 2
     if not getattr(args, "http", False):
         from .server import build_server
-        build_server(App(mode="local")).run("stdio")
+        with_app = App(mode="local")
+        try:
+            server = build_server(with_app, allowed_tools=allowed_tools)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        try:
+            server.run("stdio")
+        finally:
+            with_app.close()
         return 0
     if not args.public_url:
         print("--public-url is required with --http: the https:// address clients use.", file=sys.stderr)
@@ -80,7 +102,8 @@ def _serve(args) -> int:
     from .remote import build_remote_app
     app = App(mode="remote")
     try:
-        asgi = build_remote_app(app, args.public_url, allowed_redirect_hosts=args.allow_redirect_host)
+        asgi = build_remote_app(app, args.public_url, allowed_redirect_hosts=args.allow_redirect_host,
+                                allowed_tools=allowed_tools)
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 1
@@ -88,8 +111,11 @@ def _serve(args) -> int:
     # Only the local reverse proxy's X-Real-IP (trusted by signin._client_ip) should identify a
     # caller for the sign-in rate limit; uvicorn must not also honour X-Forwarded-For from the
     # network, or a remote attacker could forge it to dodge the lockout.
-    uvicorn.run(asgi, host=args.host, port=args.port, log_level="warning", proxy_headers=False,
-               forwarded_allow_ips="")
+    try:
+        uvicorn.run(asgi, host=args.host, port=args.port, log_level="warning", proxy_headers=False,
+                    forwarded_allow_ips="")
+    finally:
+        app.close()
     return 0
 
 
@@ -104,17 +130,19 @@ def _login(args) -> int:
     known = load_credentials()
     remember = args.remember
     client = _make_client(None, args.region)
-    unit = args.unit or (known.unit if known and known.email.lower() == email.lower() else None)
+    same_account = known is not None and known.email.lower() == email.lower()
+    unit = args.unit or (known.unit if same_account else None)
+    language = args.language or (known.language if same_account else None)
     try:
         creds = client.login(email, password, remember=remember, device_type=args.device_type,
-                             client_type=args.client_type, unit=unit)
+                             client_type=args.client_type, unit=unit, language=language)
     except SpeedianceError as exc:
         client.close()
         print(f"Login failed: {exc}", file=sys.stderr)
         return 1
     path = save_credentials(creds)
     print(f"Signed in as {creds.email} (display unit: {creds.unit}, region: {creds.region}, "
-          f"client type: {creds.client_type}). "
+          f"client type: {creds.client_type}, language: {resolve_language(creds.language)}). "
           f"Credentials saved to {path}.")
     if remember:
         print("Password stored so expired sessions renew automatically (use --no-remember to store only the token).")
@@ -168,5 +196,6 @@ def _status() -> int:
         return 1
     print("\n".join([f"Account: {creds.email}", f"Region: {creds.region}", f"Display unit: {creds.unit}",
                      f"Device type: {creds.device_type}", f"Client type: {creds.client_type}",
+                     f"Language: {resolve_language(creds.language)}",
                      f"Password remembered: {'yes' if creds.password else 'no'}", f"Data directory: {home}"]))
     return 0

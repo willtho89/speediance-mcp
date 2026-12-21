@@ -1,5 +1,9 @@
 # speediance-mcp
 
+This is the [willtho89 fork](https://github.com/willtho89/speediance-mcp) of
+[labatt/speediance-mcp](https://github.com/labatt/speediance-mcp). It uses the same package,
+command and data paths. Fork releases are on GitHub, not PyPI. See the [changelog](CHANGELOG.md).
+
 A free, open-source [MCP](https://modelcontextprotocol.io) server that lets Claude read and manage your
 **Speediance Gym Monster** training: your session history, per-set logs, exercise progress, rowing stats,
 heart rate, custom workouts and schedule — plus off-machine training and a coaching memory of your goals,
@@ -88,12 +92,12 @@ The easiest way is **pipx**, which installs the command in its own isolated envi
 
 | OS | Install pipx | Install speediance-mcp |
 |---|---|---|
-| macOS | `brew install pipx && pipx ensurepath` | `pipx install git+https://github.com/labatt/speediance-mcp` |
-| Windows | `py -m pip install --user pipx && py -m pipx ensurepath` | `pipx install git+https://github.com/labatt/speediance-mcp` |
-| Linux | `python3 -m pip install --user pipx && python3 -m pipx ensurepath` | `pipx install git+https://github.com/labatt/speediance-mcp` |
+| macOS | `brew install pipx && pipx ensurepath` | `pipx install https://github.com/willtho89/speediance-mcp/releases/download/v0.2.0/speediance_mcp-0.2.0-py3-none-any.whl` |
+| Windows | `py -m pip install --user pipx && py -m pipx ensurepath` | `pipx install https://github.com/willtho89/speediance-mcp/releases/download/v0.2.0/speediance_mcp-0.2.0-py3-none-any.whl` |
+| Linux | `python3 -m pip install --user pipx && python3 -m pipx ensurepath` | `pipx install https://github.com/willtho89/speediance-mcp/releases/download/v0.2.0/speediance_mcp-0.2.0-py3-none-any.whl` |
 
-Open a new terminal after `ensurepath`. Alternatives: `uvx --from git+https://github.com/labatt/speediance-mcp speediance-mcp`,
-or `pip install git+https://github.com/labatt/speediance-mcp` inside a virtual environment.
+Open a new terminal after `ensurepath`, then check `speediance-mcp --version`. To use a regular
+virtual environment, run `python -m pip install` with the same wheel URL.
 
 ### Sign in
 
@@ -185,14 +189,14 @@ needs forward slashes or doubled backslashes — `"C:/Users/you/.local/bin/speed
 ```
 
 **With uvx instead of pipx** (sign in first with
-`uvx --from git+https://github.com/labatt/speediance-mcp speediance-mcp login`):
+`uvx --from git+https://github.com/willtho89/speediance-mcp@v0.2.0 speediance-mcp login`):
 
 ```json
 {
   "mcpServers": {
     "speediance": {
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/labatt/speediance-mcp", "speediance-mcp"]
+      "args": ["--from", "git+https://github.com/willtho89/speediance-mcp@v0.2.0", "speediance-mcp"]
     }
   }
 }
@@ -289,6 +293,100 @@ is also the slot every remote sign-in through this server uses — with `phone`,
 through it signs your phone app out, the same as it would locally. Give a local copy of the server
 a different free slot if you run both.
 
+## Upgrade and run in a container
+
+Stop the MCP client and back up the entire data directory shown by `speediance-mcp status`. Store
+the backup privately: it contains credentials and coaching data. `pipx upgrade speediance-mcp`
+would reuse the original install source, so switch sources explicitly:
+
+```sh
+pipx install --force https://github.com/willtho89/speediance-mcp/releases/download/v0.2.0/speediance_mcp-0.2.0-py3-none-any.whl
+speediance-mcp --version
+```
+
+In a virtual environment, use `python -m pip install --upgrade` and that same wheel URL. Restart
+the client; existing credentials and config need no migration or sign-in if still valid. To roll
+back, stop the client and reinstall the exact previous package (for the original snapshot shown
+here: `pipx install --force git+https://github.com/labatt/speediance-mcp@8956b013105edf0eac3e9565261c1b6aad6636e5`).
+Restore the private backup if you need the exact prior data state; this discards post-backup changes.
+The data paths and the default English names are unchanged. To localize Speediance content, run
+`speediance-mcp login --language de` (or `en`, `fr`, `es`, `it`, `ko`) with your usual region and
+client type. The saved setting takes precedence over `SPEEDIANCE_LANGUAGE`, and the system locale
+does not change it. Localized catalogs have separate caches. Existing unusable-equipment names are
+matched through stable accessory IDs. If a saved exclusion cannot be resolved in the selected
+language (including after switching back), the tools stop and ask you to review it. The server
+will not silently rewrite preferences or enable the affected gear.
+
+### Container with local stdio
+
+Use Docker Engine with Docker Compose v2. Fetch the version's Compose file, then pull the image:
+
+```sh
+curl -fsSLo compose.yaml https://raw.githubusercontent.com/willtho89/speediance-mcp/v0.2.0/compose.yaml
+printf '%s\n' 'SPEEDIANCE_IMAGE=ghcr.io/willtho89/speediance-mcp:v0.2.0' > speediance-compose.env
+docker compose --env-file speediance-compose.env pull
+```
+
+Sign in interactively (choose your own region, units and unused slot):
+
+```sh
+docker compose --env-file speediance-compose.env run --rm --no-deps speediance login --region EU --unit kg --no-remember
+docker compose --env-file speediance-compose.env run --rm --no-deps speediance status
+```
+
+For a local build instead, clone `v0.2.0`, run `docker compose build` inside the checkout, then
+omit `--env-file speediance-compose.env` from the login, status and client commands.
+
+Choose your own region, unit, and unused client type, as for a native install. The image runs as
+UID/GID `10001`, and a named volume keeps `/data` across container replacement. Don't use
+`docker compose down -v` unless you intend to delete that data. Use a fixed Compose project name
+if moving the checkout. With a bind mount, make its host directory writable only by the chosen
+nonroot `SPEEDIANCE_UID` and `SPEEDIANCE_GID` (defaults `10001:10001`). To migrate from a native install, stop the
+native server and copy its data into `/data`, preserving private permissions and ownership for the
+container user. Don't use the same credentials concurrently from two deployments.
+
+For a trusted local MCP client, set the command to `docker` and the arguments to
+`["compose", "--env-file", "/absolute/path/to/speediance-compose.env", "-f", "/absolute/path/to/compose.yaml", "run", "--rm", "--no-deps", "-T", "speediance"]`
+(omit `--env-file` and its path for a locally built image).
+`-T` is required for JSON-RPC on stdio. This option is for a local user already authorized to use
+Docker; don't give Docker access to a networked coach just to use this option. Compose does not
+mount the Docker socket or publish any ports.
+
+The image includes `/opt/speediance/bin/python` with the installed distribution. To run your own
+stdio adapter, bind-mount its file read-only outside `/data`; set `entrypoint` to
+`["/opt/speediance/bin/python"]` and `command` to `["/opt/adapter.py"]` in a separate Compose
+override. Keep the adapter, tool restrictions and credentials outside this repository.
+
+Pin the verified GHCR digest for an immutable deployment. See the [maintainer release checks](docs/releasing.md).
+
+### Private HTTPS for a self-hosted coach
+
+Use the optional Compose override with a TLS reverse proxy already reachable by the coach and the
+user's browser on your private network. The proxy must share the Docker network `speediance-coach`
+(or set `SPEEDIANCE_COACH_NETWORK` to your existing private proxy network). Do not advertise or
+route the hostname publicly. First log in using the stdio instructions above, then start HTTP:
+
+```sh
+curl -fsSLo compose.private.yaml https://raw.githubusercontent.com/willtho89/speediance-mcp/v0.2.0/compose.private.yaml
+printf '%s\n' check_connection browse_programs get_planned_session > speediance-tools.txt
+SPEEDIANCE_PRIVATE_URL=https://speediance.coach.example \
+  SPEEDIANCE_TOOL_ALLOWLIST=./speediance-tools.txt \
+  docker compose --env-file speediance-compose.env -f compose.yaml -f compose.private.yaml up -d --no-build
+```
+
+Configure the private proxy to forward the origin's routes to `http://speediance:8765`, preserving
+the original Host header and streaming without buffering. Rate-limit OAuth requests **per client**
+at that proxy: the server treats a non-loopback Docker proxy as one peer and does not trust its
+`X-Real-IP` header. Set `SPEEDIANCE_COACH_REDIRECT_HOST` to the coach's exact redirect hostname if it is not
+already allowed. Use `https://speediance.coach.example/mcp` in the coach's Streamable HTTP MCP
+configuration. The coach must support this server's OAuth flow; it does not need the Docker socket,
+the data volume or a copy of the Speediance password. HTTP retains the existing OAuth requirement
+for tool calls. The allowlist is enforced by registration on that instance; tools not listed cannot
+be called even with a valid token. Start separate instances with isolated private data and different
+allowlists if clients need different permissions. Keep client confirmation for any allowed writes;
+there is no anonymous HTTP endpoint. Test with your coach privately before
+switching it over. Hosted claude.ai cannot connect to a private-only URL.
+
 ## Tools
 
 All weights are in your account's display unit (kg or lb) — nothing is converted.
@@ -299,11 +397,14 @@ data dir; `create_workout` and `update_workout` flag any avoided exercise they w
 | Tool | What it does |
 |---|---|
 | `check_connection` | Verify the Speediance login is live |
-| `get_calendar` | A month's scheduled and completed sessions |
-| `get_session_detail` | One session's per-exercise log — sets, reps, weights; rowing pace/power; guided-cardio intervals |
+| `get_calendar` | A month's scheduled and completed sessions, with `openWith` where supported |
+| `get_session_detail` | Logged sets, reps, weights, rowing and cardio; Speediance's saved PB flags where available |
 | `get_heart_rate` | A watch-paired session's heart-rate curve and summary |
 | `get_training_stats` | Totals between two dates |
 | `get_athlete_snapshot` | Profile, coaching memory and recent sessions in one call |
+| `get_recovery` | Opt-in readiness, sleep, wellness baselines and muscle fatigue |
+| `get_readiness_trend` | Opt-in readiness and sleep trend (up to 14 days) |
+| `get_body_metrics` | Opt-in latest body and fitness metrics where synced |
 | `get_strength_profile` | Estimated 1RM per recently trained movement |
 | `get_muscle_balance` | Which muscles the recent work loaded, push:pull and upper:lower, and what's been missed |
 | `compare_sessions` | A session versus the previous one, per movement |
@@ -318,9 +419,10 @@ data dir; `create_workout` and `update_workout` flag any avoided exercise they w
 | `create_workout` | Create a workout (verified by reading it back) |
 | `update_workout` | Edit a workout in place |
 | `delete_workout` | Delete a workout |
-| `schedule_workout` | Put a workout on a day |
-| `unschedule_workout` | Take a workout off a day |
-| `browse_programs` | Speediance's official programs |
+| `schedule_workout` | Book a template by `code` or an official course by `course_code` |
+| `unschedule_workout` | Remove a template or official course booking |
+| `browse_programs` | Official program pages, week-by-week schedules and course search |
+| `get_planned_session` | Read prescribed sets without booking; explicit calendar `type` also supports booked and AI routes |
 | `get_preferences` | The coaching memory |
 | `set_preferences` | Goal, training days, session length, load anchors, owned and unusable equipment |
 | `remember_fact` | Save one curated fact: a hard/soft constraint, preference, goal or observation (max 600 characters; near-duplicates are refused; `supersedes` replaces older facts) |
@@ -336,13 +438,53 @@ data dir; `create_workout` and `update_workout` flag any avoided exercise they w
 `get_session_detail`, `get_exercise_history`, `get_athlete_snapshot`, `get_strength_profile`, `list_exercises`,
 `mark_exercise`, `list_my_workouts`, `get_workout`, `create_workout`, `update_workout`, `delete_workout`,
 `schedule_workout`, `suggest_load`, `get_preferences`, `set_preferences`, `remember_fact` and `forget_fact`.
-The other 13 are new: `get_heart_rate`, `get_training_stats`, `compare_sessions`, `get_exercise`,
+Additional tools include `get_heart_rate`, `get_training_stats`, `compare_sessions`, `get_exercise`,
 `list_accessories`, `unschedule_workout`, `browse_programs`, `list_facts`, `import_facts`,
-`get_muscle_balance`, `log_off_machine_workout`, `get_off_machine_log` and `delete_off_machine_day`.
-`set_preferences`,
-`suggest_load` and `create_workout` take simpler inputs: typed preference fields instead of one JSON blob, and
-no Dynamic Weight modes or RM presets yet. `remember_fact` and `forget_fact` differ from GM Manager's (see
-below).
+`get_muscle_balance`, `log_off_machine_workout`, `get_off_machine_log`, `delete_off_machine_day`,
+`get_planned_session` and the three opt-in health tools.
+`set_preferences`, `suggest_load` and `create_workout` have their own schema. `remember_fact` and
+`forget_fact` differ from GM Manager's (see below).
+
+**Template loads and modes:** A set can specify `mode` (`standard`, `chain` or `eccentric`).
+Rep-based movements can use `rm` on every set with an optional movement-level `rm_preset`, instead
+of directly prescribed loads. Time and level sets do not take RM. Direct kg loads use 0.5 kg steps
+below 10 kg and whole kg through 100 kg. An update preserves untouched prescriptions, including
+variant and completion method. If verification fails, inspect the stored result before trying again;
+the server does not automatically retry a write with different loads.
+
+**Official course catalog:** `browse_programs(program_id=…)` returns `schedule` (weeks, days and courses).
+Each course has a stable `courseCode` and, when valid, a numeric `courseId` for the current version. Pass that
+number to `get_planned_session(course_id=…)`; no booking, calendar lookup or training history is needed.
+Prescriptions are in exercise order, with reps or seconds when the exercise kind is known (`count` otherwise),
+weight in `displayUnit`, and rest in seconds when provided. Missing values are not replaced with defaults.
+If an old ID no longer works, search the catalog by exact `courseCode` or by title to get the current ID.
+Pass the calendar `type` from `openWith` to opt in to booked/AI routes. Without `type` the tool
+only reads official courses. AI response handling has been tested with fixtures, not a live AI plan.
+
+To book an official course, use `schedule_workout(date=…, course_code=…)` with its exact `courseCode`,
+only when requested. To remove it, use `unschedule_workout(date=…, course_code=…)` or `add=false`.
+Do not pass both `code` (a template) and `course_code`. Check `verified` in the course-write reply:
+it tells you whether the calendar reflected the change.
+
+For list/search pages, use `browse_programs(query="strength", offset=0, limit=50)`. The default limit is 50
+per list (range 1–100). `count` and `courseCount` are totals after filtering, not page lengths. Repeat the
+same query with `nextOffset` for programs or `courseNextOffset` for courses; `null` means that list has no
+next page. A blank query lists only programs. List rows without a valid numeric ID are ignored.
+Counts use fresh summary pages, not individual course details;
+the calls report an error rather than a partial count if upstream pagination stalls or reaches its safety limit.
+Schedules are not paginated. Read-only catalog calls do not automatically sign in again if the login expires.
+
+The catalog and calendar integrate [Ian P. Christian's course work (#3)](https://github.com/labatt/speediance-mcp/pull/3)
+and [planned sessions (#6)](https://github.com/labatt/speediance-mcp/pull/6).
+
+**Optional health data and PB flags:** Health is read only when `get_recovery`, `get_readiness_trend`,
+or `get_body_metrics` is explicitly called; `get_athlete_snapshot` does not fetch it. Empty feeds have
+no available data, and an error means unknown, not normal. Speediance's saved-session `personalBests`
+appear only when the corresponding flags were provided. They are not current all-time records or the
+server's own estimates; chain-mode loads can affect weight and volume flags. Credit: Ian's
+[health (#1)](https://github.com/labatt/speediance-mcp/pull/1), [PB (#4)](https://github.com/labatt/speediance-mcp/pull/4)
+and [language (#8)](https://github.com/labatt/speediance-mcp/pull/8) contributions, and
+[DGollings' Barbell/Barbell Bar alias](https://github.com/DGollings/speediance-mcp/commit/5da53f76ed9afbbd5e1ac440f411bfcedb52ed4a).
 
 **Coaching facts** are curated rather than free text. Each fact has a `kind` — a `constraint` (with `severity`
 `hard` or `soft`), a `preference`, a `goal` or an `observation` — and a `category` (`injury`, `equipment`,
@@ -431,7 +573,7 @@ It holds `credentials.json` (your token, and your password unless you signed in 
 by you; on Windows it relies on your user profile folder's permissions. Delete the folder to erase everything.
 Set `SPEEDIANCE_MCP_HOME` to use a different folder.
 
-Nothing is sent anywhere except Speediance's own servers. Requests are paced at one per second.
+Upstream API requests go directly to Speediance and are paced at one per second.
 
 ## Security notes
 
@@ -443,8 +585,9 @@ Nothing is sent anywhere except Speediance's own servers. Requests are paced at 
 - **One session per client type.** Speediance signs out whoever last used the same client type. With the
   default `bike` type (or `nano`), this server doesn't share a slot with your phone or your Gym Monster —
   see [Choose a client type](#choose-a-client-type-so-you-dont-get-signed-out-of-your-phone-or-your-machine).
-- **Nothing is sent anywhere but Speediance.** No telemetry, no third-party services; tokens and passwords are
-  never logged.
+- **Your client sees tool results.** The server doesn't send telemetry or mirror workouts elsewhere.
+  Requested training, coaching and health results are returned to the connected MCP client. If the
+  client uses a hosted service, its handling of those results is governed by that service.
 
 ## Development
 
@@ -454,8 +597,13 @@ python3 -m venv .venv
 .venv/bin/python -m unittest discover -s tests -t . -v
 ```
 
-Tests are offline and use synthetic data only. Maintainers can run this manual check against a real account
-before a release:
+Tests are offline and use synthetic data only. Release CI tests Python 3.10–3.14 on Linux and Windows,
+checks the wheel and sdist, and builds and smokes native AMD64 and ARM64 containers. A separate
+Apple Silicon workflow runs the same Python tests and installed stdio smoke for pull requests and
+pushes to `main`. Its results are visible in Actions; macOS runner availability does not gate a release.
+Do not release with a confirmed, unresolved macOS test failure. See [the maintainer release checks](docs/releasing.md).
+
+Maintainers can run this manual check against a real account before a release:
 
 - sign in and run `get_athlete_snapshot`;
 - create, verify and delete a throwaway workout;

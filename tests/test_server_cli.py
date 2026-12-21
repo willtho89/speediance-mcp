@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import json
 import os
 import shutil
 import tempfile
@@ -26,12 +27,13 @@ EXPECTED_TOOLS = {
     "get_preferences", "set_preferences", "remember_fact", "forget_fact", "list_facts", "import_facts",
     "unschedule_workout", "get_training_stats", "compare_sessions", "browse_programs", "get_exercise",
     "list_accessories", "get_heart_rate", "get_muscle_balance",
-    "log_off_machine_workout", "get_off_machine_log", "delete_off_machine_day",
+    "log_off_machine_workout", "get_off_machine_log", "delete_off_machine_day", "get_planned_session",
+    "get_recovery", "get_readiness_trend", "get_body_metrics",
 }
 
 
 class TestServer(unittest.TestCase):
-    def test_exactly_the_32_tools_with_descriptions(self):
+    def test_all_tools_have_descriptions_and_expected_names(self):
         app, _ = make_app(self)
         tools = asyncio.run(build_server(app).list_tools())
         self.assertEqual({t.name for t in tools}, EXPECTED_TOOLS)
@@ -57,7 +59,7 @@ class TestServer(unittest.TestCase):
     def test_calls_route_through_the_app(self):
         app, _ = make_app(self)
         result = asyncio.run(build_server(app).call_tool("get_training_stats", {"start": "2026-08-01", "end": "2026-08-31"}))
-        self.assertIn('"sessions": 4', result.content[0].text)
+        self.assertEqual(json.loads(result.content[0].text)["sessions"], 4)
 
     def test_expired_session_mid_conversation_says_how_to_fix(self):
         routes = fx.standard_routes()
@@ -148,6 +150,21 @@ class TestCLI(unittest.TestCase):
         self.assertEqual(fake.calls("POST", "/api/app/v2/login/byPass")[0].headers["App_type"], "NANO")
         _, out, _ = self.run_cli("status")
         self.assertIn("nano", out)
+
+    def test_explicit_language_is_used_from_first_login_and_kept_on_repeat(self):
+        routes = fx.standard_routes()
+        routes[("POST", "/api/app/v2/login/verifyIdentity")] = {"isExist": True, "hasPwd": True}
+        routes[("POST", "/api/app/v2/login/byPass")] = {"token": "new-token", "appUserId": 1001, "unit": 1}
+        factory, fake = self.fake_client_factory(routes)
+        with mock.patch.object(cli, "_make_client", factory), mock.patch("getpass.getpass", return_value="pw"):
+            for args in (("--language", "de"), ()):
+                result, _, errors = self.run_cli("login", "--email", "athlete@example.com", *args)
+                self.assertEqual(result, 0, errors)
+                self.assertEqual(load_credentials(self.home).language, "de")
+            self.assertTrue(all(r.headers["Accept-Language"] == "de" for r in fake.requests))
+            result, _, errors = self.run_cli("login", "--email", "another@example.com")
+            self.assertEqual(result, 0, errors)
+            self.assertEqual(fake.requests[-1].headers["Accept-Language"], "en")
 
     def test_login_rejects_unknown_client_type(self):
         with self.assertRaises(SystemExit):

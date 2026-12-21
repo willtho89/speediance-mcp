@@ -344,24 +344,21 @@ upper bound. Skipped sets: reps sets skip on `done == 0`, timed/level sets on `s
 
 ### 8.3 Template writes
 
-Encoded in `speediance.writes`:
+Current fork behavior (supersedes the phase 1 preset discussion above):
 
 1. `totalCapacity` is **never null** (null → HTTP 500). Always a computed number.
-2. **Unit-dependent preset and capacity.** The server appears to read these fields as
-   pounds.
-   - **lb accounts:** `templatePresetId: -1` with weights verbatim, `totalCapacity` as the
-     raw sum. This is the author's app's behavior, live-verified (35 saved → 35 lb shown).
-   - **kg accounts:** `templatePresetId: 1` and `totalCapacity × 2.2`, per
-     pookey/speediance-cli, which verified it on kg accounts (a non-positive preset there
-     divides every weight by 2.2).
+2. **Unit-dependent payloads.** Direct loads use Customize (`templatePresetId: -1`).
+   For kg accounts, scale direct weights and capacities at the save boundary by 2.2; the public
+   tools and verification still use the display unit. Below 10 kg, use 0.5 kg steps; from 10
+   through 100 kg use 1 kg steps. Do not retry with a different preset if verification fails.
 3. *(merged into rule 2)*
 4. A unilateral movement (`isLeftRight`) with no explicit sides gets sides auto-alternated
    `1,2,1,2,…`. All-`0` sides → HTTP 500.
-5. `counterweight2` is always sent empty (a non-empty value clobbers weights server-side).
-6. **Verify by read-back.** After a create/update, fetch the template and compare stored
-   weights and reps with what was sent. On a mismatch, return `verified:false` and the diff
-   rather than claiming success. Rules 2 and 3 are unverified on lb accounts; this check makes
-   a wrong assumption visible instead of silent.
+5. `counterweight2` is empty for new direct loads. Supported RM presets encode separate
+   integer RM prescriptions there. Untouched template fields are preserved or a lossy edit is refused.
+6. **Verify by read-back.** Verify stored loads for direct sets and the prescription, not the
+   machine-calculated weights, for RM sets. Report `verified:false` on mismatch rather than
+   retrying or claiming success.
 
 ### 8.4 Free Lift
 

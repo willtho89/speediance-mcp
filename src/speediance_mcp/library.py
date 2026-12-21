@@ -49,6 +49,12 @@ def _norm(text) -> str:
     return " ".join(str(text or "").lower().split())
 
 
+def equipment_key(name: str) -> str:
+    """The accessory service calls the same bar 'Barbell' (legacy) and 'Barbell Bar' (new)."""
+    key = _norm(name)
+    return "barbell" if key == "barbell bar" else key
+
+
 def resolve_exercise(items: list[dict], name: str) -> tuple[dict | None, list[dict]]:
     """Exact name, then a unique prefix, then a unique all-words match. Ambiguity returns candidates."""
     query = _norm(name)
@@ -72,9 +78,9 @@ def filter_exercises(items: list[dict], *, query: str = "", muscle: str = "", ca
                      marks: dict | None = None, include_avoided: bool = False, limit: int = 60,
                      unusable: list[str] | None = None) -> list[dict]:
     marks = marks or {}
-    owned_set = {_norm(o) for o in (owned or [])}
+    owned_set = {equipment_key(o) for o in (owned or [])}
     # Equipment owned but unusable is worse than unowned: the move looks available.
-    unusable_set = {_norm(u) for u in (unusable or [])}
+    unusable_set = {equipment_key(u) for u in (unusable or [])}
     words = _norm(query).split()
     out = []
     for item in items:
@@ -91,9 +97,9 @@ def filter_exercises(items: list[dict], *, query: str = "", muscle: str = "", ca
             continue
         if equipment and not any(_norm(equipment) in _norm(e) for e in item["equipment"]):
             continue
-        if owned_only and not all(_norm(e) in owned_set for e in item["equipment"]):
+        if owned_only and not all(equipment_key(e) in owned_set for e in item["equipment"]):
             continue
-        if unusable_set and any(_norm(e) in unusable_set for e in item["equipment"]):
+        if unusable_set and any(equipment_key(e) in unusable_set for e in item["equipment"]):
             continue
         out.append({**item, "mark": mark})
     out.sort(key=lambda i: (i["mark"] != "preferred", i["name"].lower()))

@@ -1,0 +1,13 @@
+# Build context allowlist: never send credentials, an export, or an exercise cache to Docker.
+**
+!Dockerfile
+!pyproject.toml
+!README.md
+!LICENSE
+!src/
+!src/speediance_mcp/
+!src/speediance_mcp/speediance/
+!src/speediance_mcp/tools/
+!src/speediance_mcp/**/*.py
+**/__pycache__/
+**/*.py[cod]

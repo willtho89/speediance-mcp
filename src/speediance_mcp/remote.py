@@ -7,6 +7,7 @@ The SDK serves the OAuth endpoints; our provider, sign-in page and store supply 
 from __future__ import annotations
 
 import time
+from contextlib import asynccontextmanager
 from typing import Callable, Iterable
 from urllib.parse import urlparse
 
@@ -45,7 +46,8 @@ def speediance_verifier(app, transport=None) -> Callable[[str, str], None]:
 
 def build_remote_app(app, public_url: str, *, verify: Callable[[str, str], None] | None = None,
                      clock: Callable[[], float] = time.time,
-                     allowed_redirect_hosts: Iterable[str] | None = None):
+                     allowed_redirect_hosts: Iterable[str] | None = None,
+                     allowed_tools: Iterable[str] | None = None):
     parsed = urlparse(public_url)
     if parsed.scheme != "https" or not parsed.netloc:
         raise ValueError("--public-url must be the https:// address clients use, e.g. https://mcp.example.com")
@@ -63,17 +65,22 @@ def build_remote_app(app, public_url: str, *, verify: Callable[[str, str], None]
                                            allowed_redirect_hosts=tuple(DEFAULT_REDIRECT_HOSTS) +
                                            tuple(allowed_redirect_hosts))
     gate = LoginGate(store, verify or speediance_verifier(app), creds.email, clock=clock)
-    server = build_server(
-        app,
-        auth_server_provider=provider,
-        auth=AuthSettings(
-            issuer_url=public_url,
-            resource_server_url=f"{public_url}/mcp",
-            client_registration_options=ClientRegistrationOptions(enabled=True),
-            revocation_options=RevocationOptions(enabled=True),
-            validate_token_resource=False,
-        ),
-    )
+    try:
+        server = build_server(
+            app,
+            allowed_tools=allowed_tools,
+            auth_server_provider=provider,
+            auth=AuthSettings(
+                issuer_url=public_url,
+                resource_server_url=f"{public_url}/mcp",
+                client_registration_options=ClientRegistrationOptions(enabled=True),
+                revocation_options=RevocationOptions(enabled=True),
+                validate_token_resource=False,
+            ),
+        )
+    except Exception:
+        store.close()
+        raise
     show, submit = sign_in_handlers(provider, store, gate)
     server.custom_route("/login", methods=["GET"])(show)
     server.custom_route("/login", methods=["POST"])(submit)
@@ -81,5 +88,17 @@ def build_remote_app(app, public_url: str, *, verify: Callable[[str, str], None]
     host = parsed.netloc.lower()
     if host.endswith(":443"):
         host = host[:-len(":443")]
-    return server.streamable_http_app(transport_security=TransportSecuritySettings(
+    asgi = server.streamable_http_app(transport_security=TransportSecuritySettings(
         allowed_hosts=[host], allowed_origins=[public_url, "https://claude.ai", "https://claude.com"]))
+    sdk_lifespan = asgi.router.lifespan_context
+
+    @asynccontextmanager
+    async def lifespan(starlette_app):
+        try:
+            async with sdk_lifespan(starlette_app) as state:
+                yield state
+        finally:
+            store.close()
+
+    asgi.router.lifespan_context = lifespan
+    return asgi

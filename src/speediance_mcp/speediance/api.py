@@ -9,18 +9,40 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from .client import NotFound, Rejected, SpeedianceClient, SpeedianceError, WrongNamespace
+from .client import (DEFAULT_LANGUAGE, NotFound, Rejected, SpeedianceClient, SpeedianceError,
+                     WrongNamespace, resolve_language)
 from .routes import FREE_INTERVALS_ROUTE, SUMMARY_ROUTES, detail_path, routes_to_try
+from .writes import wire_body
 
 HISTORY_START = "2020-01-01"
 HISTORY_TTL = 600.0
 LIBRARY_TTL = 24 * 3600.0
 LIBRARY_BATCH = 50
 STATS_PAGE = 50
+PROGRAM_PAGE = 200
+COURSE_PAGE = 100
+CATALOG_MAX_PAGES = 100
+COURSE_PLAN_ROUTE = "/api/app/v2/course/info/{course_id}"
+AI_PLAN_ROUTE = "/api/app/aiCourse/info/{course_id}"
+PLAN_MISSING_CODE = 100026
+AI_CALENDAR_TYPE = 4
+PLAN_CALENDAR_TYPES = (1, 2, AI_CALENDAR_TYPE)
 
 
 class SessionNotFound(SpeedianceError):
     """The training id is not in this account's history."""
+
+
+class CatalogPageError(SpeedianceError):
+    """The catalog cannot be paged reliably."""
+
+
+class PlanNotFound(SpeedianceError):
+    """The requested course prescription is unavailable."""
+
+
+class InvalidCoursePlan(SpeedianceError):
+    """The response is not a prescription for the requested course."""
 
 
 class SpeedianceAPI:
@@ -31,7 +53,7 @@ class SpeedianceAPI:
         self._today = today or dt.date.today
         self._clock = clock
         self._history_cache: tuple[float, dict[int, dict]] | None = None
-        self._accessories: list[dict] | None = None
+        self._accessories: dict[str, list[dict]] = {}
         self._lock = threading.Lock()
         self._library_lock = threading.Lock()
 
@@ -117,9 +139,12 @@ class SpeedianceAPI:
         return self.client.get("/api/mobile/v2/report/userTrainingDataStat",
                                params={"startDate": start, "endDate": end}) or {}
 
-    def calendar(self, month: str) -> list:
-        return self.client.get("/api/app/v5/trainingCalendar/monthNew",
-                               params={"date": month, "selectedDeviceType": self.device_type}) or []
+    def calendar(self, month: str, *, require_list: bool = False) -> list:
+        data = self.client.get("/api/app/v5/trainingCalendar/monthNew",
+                               params={"date": month, "selectedDeviceType": self.device_type})
+        if require_list and not isinstance(data, list):
+            raise SpeedianceError("Speediance returned an invalid calendar.")
+        return data or []
 
     def exercise_stats(self, group_id, max_weeks: int = 50) -> list[dict]:
         """Per-movement stat rows. NOTE: each row is a WEEK, not a day or a session —
@@ -136,6 +161,41 @@ class SpeedianceAPI:
             page += 1
         return out[:max_weeks]
 
+    # --- opt-in recovery and health -------------------------------------------
+    def _health_get(self, path: str, params=None) -> Any:
+        return self.client.request("GET", path, params=params, allow_password_relogin=False)
+
+    def physical_condition(self, date: str) -> dict:
+        return self._health_get("/api/mobile/userHealth/physicalCondition/detailByDate", {"dateStr": date}) or {}
+
+    def sleep(self, date: str) -> dict:
+        """The night that ended on date."""
+        return self._health_get("/api/mobile/userHealth/sleep", {"dateStr": date}) or {}
+
+    def sleep_standard(self) -> dict:
+        return self._health_get("/api/mobile/userHealth/sleepStandard") or {}
+
+    def wellness_full_day(self) -> dict:
+        return self._health_get("/api/mobile/userHealth/monitor/detail") or {}
+
+    def wellness_overnight(self) -> dict:
+        return self._health_get("/api/mobile/userHealth/monitor/index") or {}
+
+    def muscle_fatigue(self) -> list:
+        return self._health_get("/api/app/userDataStat/trainingMuscleDetail") or []
+
+    def part_fatigue(self) -> list:
+        return self._health_get("/api/app/userDataStat/trainingPartFatigueInfo") or []
+
+    def body_metrics(self) -> dict:
+        return self._health_get("/api/mobile/userHealth/newIndex/healthData") or {}
+
+    def health_scores(self) -> dict:
+        return self._health_get("/api/mobile/userHealth/newIndex/healthScore") or {}
+
+    def home_indicators(self) -> dict:
+        return self._health_get("/api/mobile/homePageInfo/topIndicatorVal") or {}
+
     # --- templates and calendar ----------------------------------------------
     def templates(self) -> list[dict]:
         return self.client.get("/api/app/v4/customTrainingTemplate/appPage",
@@ -145,7 +205,8 @@ class SpeedianceAPI:
         return self.client.get("/api/app/v3/customTrainingTemplate/detailByCode", params={"code": code})
 
     def save_template(self, body: dict) -> Any:
-        return self.client.post("/api/app/v2/customTrainingTemplate", body)
+        """Save a build_template body, which is in the display unit; wire_body converts it."""
+        return self.client.post("/api/app/v2/customTrainingTemplate", wire_body(body, self.unit))
 
     def delete_template(self, template_id) -> None:
         self.client.delete("/api/app/customTrainingTemplate", params={"ids": int(template_id)})
@@ -154,22 +215,35 @@ class SpeedianceAPI:
         return self.client.post("/api/app/templateReservation", {
             "status": int(status), "deviceType": self.device_type, "thatDay": date, "templateCode": code})
 
+    def reserve_course(self, date: str, code: str, status: int) -> Any:
+        return self.client.post("/api/app/courseReservation", {
+            "status": status, "deviceType": self.device_type, "thatDay": date, "courseCode": code})
+
     # --- exercise library ----------------------------------------------------
-    def accessories(self) -> list[dict]:
-        if self._accessories is None:
-            self._accessories = self.client.get("/api/app/accessories/list") or []
-        return self._accessories
+    def accessories(self, *, language: str | None = None) -> list[dict]:
+        language = self.client.language if language is None else resolve_language(language)
+        if language not in self._accessories:
+            data = self.client.get("/api/app/accessories/list", language=language)
+            if data is not None and not isinstance(data, list):
+                raise SpeedianceError("Speediance returned an invalid accessories catalog.")
+            self._accessories[language] = [row for row in data or [] if isinstance(row, dict)]
+        return self._accessories[language]
 
     def exercise(self, group_id) -> dict:
         return self.client.get(f"/api/app/actionLibraryGroup/{int(group_id)}", params={"isDisplay": 1}) or {}
 
-    def exercise_batch(self, ids) -> list[dict]:
-        rows = self.client.get("/api/app/actionLibraryGroup/list", params=[("ids", int(i)) for i in ids]) or []
+    def exercise_batch(self, ids, *, language: str | None = None) -> list[dict]:
+        rows = self.client.get("/api/app/actionLibraryGroup/list", params=[("ids", int(i)) for i in ids],
+                               language=language) or []
         return [r for r in rows if isinstance(r, dict)]
 
-    def library(self, force: bool = False) -> list[dict]:
+    def library(self, force: bool = False, *, language: str | None = None) -> list[dict]:
         """The raw exercise catalog, cached on disk for 24 hours (~1,000 movements)."""
-        path = self.cache_dir / f"library-{self.client.region}-{self.device_type}.json"
+        language = self.client.language if language is None else resolve_language(language)
+        # Keep the existing English cache; pin the language for every page even after a credential reload.
+        suffix = "" if language == DEFAULT_LANGUAGE else f"-{language}"
+        device = self.device_type
+        path = self.cache_dir / f"library-{self.client.region}-{device}{suffix}.json"
         if not force:
             cached = self._cached_library(path)
             if cached is not None:
@@ -180,7 +254,7 @@ class SpeedianceAPI:
                 cached = self._cached_library(path)
                 if cached is not None:
                     return cached
-            items = self._fetch_library()
+            items = self._fetch_library(device, language)
             try:
                 path.write_text(json.dumps({"fetched_at": self._clock(), "items": items}), encoding="utf-8")
             except OSError:
@@ -196,14 +270,13 @@ class SpeedianceAPI:
             pass
         return None
 
-    def _fetch_library(self) -> list[dict]:
-        device = self.device_type
-        tabs = self.client.get("/api/app/actionLibraryTab/list", params={"deviceType": device}) or []
+    def _fetch_library(self, device: int, language: str) -> list[dict]:
+        tabs = self.client.get("/api/app/actionLibraryTab/list", params={"deviceType": device}, language=language) or []
         order: list[int] = []
         tab_of: dict[int, str] = {}
         for tab in tabs:
             groups = self.client.get("/api/app/actionLibraryGroup/trainingPartGroup",
-                                     params={"tabId": tab["id"], "deviceTypeList": device}) or []
+                                     params={"tabId": tab["id"], "deviceTypeList": device}, language=language) or []
             for group in groups:
                 for action in group.get("actionLibraryGroupList") or []:
                     gid = action.get("id")
@@ -212,14 +285,92 @@ class SpeedianceAPI:
                         order.append(gid)
         items: list[dict] = []
         for start in range(0, len(order), LIBRARY_BATCH):
-            for raw in self.exercise_batch(order[start:start + LIBRARY_BATCH]):
+            for raw in self.exercise_batch(order[start:start + LIBRARY_BATCH], language=language):
                 raw.setdefault("tabName", tab_of.get(raw.get("id"), ""))
                 items.append(raw)
         return items
 
     # --- programs --------------------------------------------------------------
     def programs(self) -> list[dict]:
-        return self.client.get("/api/mobile/exclusivePlan/page", params={"pageNo": 1, "pageSize": 200}) or []
+        return self._catalog("/api/mobile/exclusivePlan/page", PROGRAM_PAGE)
+
+    def courses(self) -> list[dict]:
+        # The course endpoint expects the plural spelling; larger page sizes can fail.
+        return self._catalog("/api/app/v2/course/page", COURSE_PAGE, deviceTypes=self.device_type)
+
+    def _catalog(self, path: str, size: int, **params: int) -> list[dict]:
+        rows: list[dict] = []
+        seen: set[int] = set()
+        for page in range(1, CATALOG_MAX_PAGES + 1):
+            data = self._catalog_get(path, {"pageNo": page, "pageSize": size, **params})
+            if data is None or data == []:
+                return rows
+            if not isinstance(data, list) or len(data) > size:
+                raise CatalogPageError("Speediance returned an invalid catalog page.")
+            for row in data:
+                if not isinstance(row, dict):
+                    continue
+                handle = row.get("id")
+                if type(handle) is not int or handle <= 0:
+                    continue  # An unopenable row is not a result or a separate version.
+                if handle in seen:
+                    raise CatalogPageError("Speediance repeated a catalog entry; cannot continue reliably.")
+                seen.add(handle)
+                rows.append(row)
+            if len(data) < size:
+                return rows
+        raise CatalogPageError("Speediance catalog page limit reached; cannot return a complete count.")
 
     def program(self, program_id) -> dict:
-        return self.client.get(f"/api/app/exclusivePlan/{int(program_id)}") or {}
+        return self._catalog_get(f"/api/app/exclusivePlan/{int(program_id)}") or {}
+
+    def _catalog_get(self, path: str, params=None) -> Any:
+        # A read-only catalog call must not implicitly POST a password re-login.
+        return self.client.request("GET", path, params=params, allow_password_relogin=False)
+
+    def course_plan(self, course_id: int) -> dict:
+        return self._get_course_plan(course_id, ai=False)
+
+    def calendar_course_plan(self, course_id: int, calendar_type: int) -> tuple[str, dict]:
+        """Try the explicitly requested route first; only 100026 permits the other route."""
+        ai = calendar_type == AI_CALENDAR_TYPE
+        try:
+            data = self._get_course_plan(course_id, ai=ai, retry_missing_resource=True)
+        except Rejected as exc:
+            if exc.status_code != 200 or str(exc.code) != str(PLAN_MISSING_CODE):
+                raise
+            ai = not ai
+            data = self._get_course_plan(course_id, ai=ai)
+        return ("ai" if ai else "course"), data
+
+    def _get_course_plan(self, course_id: int, *, ai: bool, retry_missing_resource: bool = False) -> dict:
+        if type(course_id) is not int or course_id <= 0:
+            raise ValueError("course_id must be a positive integer from browse_programs.")
+        route = AI_PLAN_ROUTE if ai else COURSE_PLAN_ROUTE
+        try:
+            data = self._catalog_get(route.format(course_id=course_id), {"weightConfig": 1})
+        except NotFound as exc:
+            raise PlanNotFound() from exc
+        except Rejected as exc:
+            if not retry_missing_resource and str(exc.code) == str(PLAN_MISSING_CODE):
+                raise PlanNotFound() from exc
+            raise
+        if data is None or data == {}:
+            raise PlanNotFound()
+        if (not isinstance(data, dict) or type(data.get("id")) is not int
+                or data["id"] != course_id or data.get("isAICourse") not in (None, ai)):
+            raise InvalidCoursePlan(f"Speediance did not return the requested {'AI plan' if ai else 'official course'}.")
+        return data
+
+    def course_exercise_groups(self, ids: list[int]) -> list[dict]:
+        """Read only the exercise kinds needed for one prescription, without the library cache."""
+        groups = []
+        for start in range(0, len(ids), LIBRARY_BATCH):
+            params = [("ids", gid) for gid in ids[start:start + LIBRARY_BATCH]]
+            try:
+                data = self._catalog_get("/api/app/actionLibraryGroup/list", params)
+            except NotFound:
+                continue  # No library metadata: retain an unlabelled count.
+            if isinstance(data, list):
+                groups.extend(row for row in data if isinstance(row, dict))
+        return groups

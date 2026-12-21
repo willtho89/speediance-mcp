@@ -1,26 +1,50 @@
 from __future__ import annotations
 
+import datetime as dt
+
 from mcp.server.mcpserver.exceptions import ToolError
 
-from ..speediance.api import SessionNotFound
+from ..speediance.api import PLAN_CALENDAR_TYPES, SessionNotFound
+from ..speediance.client import SpeedianceError
 from ..speediance import offmachine as offmachine_adapt
 from ..speediance.parsing import (
     derive_cardio_stats, downsample, find_uuid, heart_rate_values, intervals_from, is_cardio,
     rowing_telemetry, session_uuid,
 )
 from ..speediance.routes import FREE_ROUTE, MANUAL_TYPE
+from ..speediance.writes import MODE_NAMES
 from ._common import is_health_import, other_activity, parse_date, parse_month, session_exercises
 
 ROWING_GAP_NOTE = ("No per-interval detail for this session: it has no rowing telemetry and isn't a "
                    "guided cardio session, so only the totals above are available.")
 HR_POINTS = 600
+WRITEBACK_SLACK = dt.timedelta(minutes=2)
+MODE_HINT_NOTE = ("modeHint comes from the source template's likely post-session write-back, not "
+                  "from the session telemetry. The overload amount is not recorded.")
+
+
+def _calendar_open_with(entry: dict) -> dict | None:
+    if entry.get("isFinish") == 1 and entry.get("trainingId"):
+        return {"tool": "get_session_detail", "training_id": entry["trainingId"]}
+    course_id = entry.get("courseId")
+    if type(course_id) is int and course_id > 0:
+        target = {"tool": "get_planned_session", "course_id": course_id}
+        kind = entry.get("type")
+        if type(kind) is int and kind in PLAN_CALENDAR_TYPES:
+            target["type"] = kind
+        return target
+    if not course_id and entry.get("templateId") and entry.get("code"):
+        return {"tool": "get_workout", "code": entry["code"]}
+    return None
 
 
 def get_calendar(app, month: str) -> dict:
     """What's scheduled and trained in a month (`month` = 'YYYY-MM'). Each day carries its
     trainingPlanList. The raw calendar feed hides completed custom-template sessions, so completed
     sessions from the history feed are merged in with source:"history"; pass their trainingId to
-    get_session_detail. Reservations (isReservation:true) are scheduled templates. Activity imported
+    get_session_detail. `openWith` gives the tool and arguments for recognized entries. Reservations
+    (isReservation:true) may be custom templates or official courses; a courseReservationId identifies a
+    course booking, whose `code` is its course_code, not a template code. Activity imported
     from the user's phone health app (walks, rides, other off-machine work that reached Speediance)
     is listed per day under otherActivities — count it in weekly load, but it isn't a gym session.
     Speediance only holds what the phone synced; other sources (e.g. a wellness app) may have more."""
@@ -36,12 +60,16 @@ def get_calendar(app, month: str) -> dict:
             continue
         day = by_date.setdefault(date, {"date": date, "trainingPlanList": []})
         plans = day.setdefault("trainingPlanList", [])
-        if any(p.get("trainingId") == record.get("trainingId") for p in plans):
+        if any(isinstance(p, dict) and p.get("trainingId") == record.get("trainingId") for p in plans):
             continue
         plans.append({"trainingId": record.get("trainingId"), "type": record.get("type"),
                       "title": record.get("title"), "isFinish": 1, "source": "history",
                       "trainingTime": record.get("trainingTime"), "totalCapacity": record.get("totalCapacity"),
                       "calorie": record.get("calorie")})
+    for day in by_date.values():
+        for entry in day.get("trainingPlanList") or []:
+            if isinstance(entry, dict) and (target := _calendar_open_with(entry)):
+                entry["openWith"] = target
     return {"month": month, "displayUnit": app.api.unit, "days": [by_date[k] for k in sorted(by_date) if k]}
 
 
@@ -56,7 +84,12 @@ def get_session_detail(app, training_id: int, type: int = 0) -> dict:
     history. Rowing/ski sessions add `cardio` (pace per 500m, speed, watts, calories/min); guided
     cardio adds per-interval rows, and rowing with recorded telemetry adds `rowing` — per-block
     stroke rate, pace, watts and how much of each block stayed inside its target stroke-rate band.
-    Weights are already in displayUnit — never convert."""
+    Weights are already in displayUnit — never convert. Where provided, `personalBests` shows
+    Speediance's weight, volume and 1RM flags when the session was saved, not current records.
+    Missing flags do not prove a record wasn't set. Logged weights can reflect measured force,
+    not the configured load (especially in chain mode). Mode and overload aren't recorded in the
+    session; a modeHint is only an inference from the source template's matching recent write-back.
+    Without it, the mode is unknown, not necessarily standard."""
     try:
         record = app.api.find_session(training_id)
     except SessionNotFound:
@@ -97,6 +130,11 @@ def get_session_detail(app, training_id: int, type: int = 0) -> dict:
            "sessionType": record.get("type"), "displayUnit": app.api.unit,
            "exercises": parsed["exercises"], "warnings": parsed["warnings"],
            "heartRateAvailable": bool(find_uuid(route, payload)) and _heart_rate_present(parsed["exercises"])}
+    if any("personalBests" in ex for ex in out["exercises"]):
+        out["personalBests"] = [{"exercise": ex["name"], "kinds": ex["personalBests"]}
+                                for ex in out["exercises"] if ex.get("personalBests")]
+    if route == "cttTrainingInfoDetail" and _add_mode_hints(app, record, out["exercises"]):
+        out["modeHintNote"] = MODE_HINT_NOTE
     if isinstance(payload, dict) and payload.get("showHeartGraph") and find_uuid(route, payload):
         out["heartRateAvailable"] = True
     if is_cardio(summary) or is_cardio(record):
@@ -116,6 +154,69 @@ def get_session_detail(app, training_id: int, type: int = 0) -> dict:
         if not guided and not out.get("intervals") and not out.get("rowing"):
             out["note"] = ROWING_GAP_NOTE
     return out
+
+
+def _session_time(value) -> dt.datetime | None:
+    try:
+        return dt.datetime.strptime(str(value), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def _add_mode_hints(app, record: dict, exercises: list[dict]) -> bool:
+    template_id = record.get("templateId")
+    created, started = _session_time(record.get("createTime")), _session_time(record.get("startTime"))
+    if not template_id or not created or not started or not exercises:
+        return False
+    try:
+        history = app.api.history_index(refresh=True)
+        fresh = history.get(int(record["trainingId"]))
+        if not fresh or any(fresh.get(k) != record.get(k) for k in ("templateId", "startTime", "createTime")):
+            return False
+        for r in history.values():
+            if str(r.get("templateId")) != str(template_id) or str(r.get("trainingId")) == str(record["trainingId"]):
+                continue
+            other_start, other_create = _session_time(r.get("startTime")), _session_time(r.get("createTime"))
+            if not other_start or other_start >= started or (other_create and other_create >= created):
+                return False
+        rows = [r for r in app.api.templates() if isinstance(r, dict) and str(r.get("id")) == str(template_id)]
+        if len(rows) != 1 or not rows[0].get("code"):
+            return False
+        code = rows[0]["code"]
+        detail = app.api.template(code)
+    except (SpeedianceError, TypeError, ValueError, OverflowError):
+        return False  # The hint is optional; the completed-session data remains useful.
+    if not isinstance(detail, dict) or str(detail.get("id")) != str(template_id) or detail.get("code") != code:
+        return False
+    updated = _session_time(detail.get("updateTime"))
+    if not updated or not created <= updated <= created + WRITEBACK_SLACK:
+        return False
+    movements = detail.get("actionLibraryList")
+    if not isinstance(movements, list) or not all(isinstance(a, dict) for a in movements):
+        return False
+    try:
+        movements = sorted(movements, key=lambda a: int(a.get("sort") or 0))
+    except (TypeError, ValueError, OverflowError):
+        return False
+    groups = [str(a.get("groupId") or "") for a in movements]
+    if (not all(groups) or len(set(groups)) != len(groups)
+            or groups != [str(e.get("groupId") or "") for e in exercises]):
+        return False
+    hinted = False
+    for action, exercise in zip(movements, exercises):
+        modes = str(action.get("sportMode") or "").split(",")
+        counts = str(action.get("setsAndReps") or "").split(",")
+        sides = str(action.get("leftRight") or "").split(",")
+        if (exercise.get("kind") != "reps" or exercise.get("skippedSets")
+                or not len(modes) == len(counts) == len(sides) == exercise["sets"]
+                or not all(m.strip() in ("1", "2", "3") for m in modes)):
+            continue
+        if any(c.strip() != str(s.get("targetReps")) or side.strip() != str(s.get("side") or 0)
+               for c, side, s in zip(counts, sides, exercise["setLog"])):
+            continue
+        exercise["modeHint"] = [MODE_NAMES[int(m)] for m in modes]
+        hinted = True
+    return hinted
 
 
 def _rowing_present(*sources) -> bool:

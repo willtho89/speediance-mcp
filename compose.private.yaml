@@ -1,0 +1,31 @@
+# Explicit opt-in; add with -f compose.yaml -f compose.private.yaml.
+services:
+  speediance:
+    command:
+      - serve
+      - --http
+      - --host
+      - 0.0.0.0
+      - --public-url
+      - "${SPEEDIANCE_PRIVATE_URL:?set an HTTPS origin reachable only on your private network}"
+      - --allow-redirect-host
+      - "${SPEEDIANCE_COACH_REDIRECT_HOST:-localhost}"
+      - --tool-allowlist
+      - /run/speediance-tools
+    volumes:
+      - type: bind
+        source: "${SPEEDIANCE_TOOL_ALLOWLIST:?set an existing tool allowlist file}"
+        target: /run/speediance-tools
+        read_only: true
+        bind:
+          create_host_path: false
+    stdin_open: false
+    restart: unless-stopped
+    networks:
+      - default # outbound Speediance API requests
+      - coach  # private TLS reverse proxy, no published host ports
+
+networks:
+  coach:
+    external: true
+    name: ${SPEEDIANCE_COACH_NETWORK:-speediance-coach}
