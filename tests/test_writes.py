@@ -41,7 +41,7 @@ class TestWireBody(unittest.TestCase):
         body = writes.build_template("Pull", [ROW], unit="kg", device_type=1)
         wire = writes.wire_body(body, "kg")
         action = wire["actionLibraryList"][0]
-        self.assertEqual((action["weights"], action["capacity"], wire["totalCapacity"]), ("110.00,110.00", 1760.0, 1760.0))
+        self.assertEqual((action["weights"], action["capacity"], wire["totalCapacity"]), ("110,110", 1760.0, 1760.0))
         self.assertEqual(body["actionLibraryList"][0]["weights"], "50.0,50.0")  # the built body is untouched
 
     def test_kg_positive_preset_goes_verbatim_but_total_still_scales(self):
@@ -174,6 +174,13 @@ class TestReadAndVerify(unittest.TestCase):
             self.assertTrue(any("weights" in p for p in writes.verify(body, stored)))
         stored["actionLibraryList"][0]["weights"] = "49.99999999999999,50"
         self.assertEqual(writes.verify(body, stored), [])
+
+    def test_missing_direct_zero_load_is_not_verified(self):
+        spec = dict(ROW, sets=writes.validate_sets("reps", [{"reps": 8, "weight": 0}]))
+        body = writes.build_template("x", [spec], unit="kg", device_type=1)
+        stored = self.stored(body)
+        stored["actionLibraryList"][0]["weights"] = ""
+        self.assertTrue(any("weights" in p for p in writes.verify(body, stored)))
 
     def test_count_mismatch(self):
         body = writes.build_template("x", [ROW], unit="lb", device_type=1)

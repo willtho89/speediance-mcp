@@ -144,7 +144,8 @@ def _add_mode_hints(app, record: dict, exercises: list[dict]) -> bool:
         return False
     try:
         history = app.api.history_index(refresh=True)
-        if int(record["trainingId"]) not in history:
+        fresh = history.get(int(record["trainingId"]))
+        if not fresh or any(fresh.get(k) != record.get(k) for k in ("templateId", "startTime", "createTime")):
             return False
         for r in history.values():
             if str(r.get("templateId")) != str(template_id) or str(r.get("trainingId")) == str(record["trainingId"]):
@@ -155,10 +156,11 @@ def _add_mode_hints(app, record: dict, exercises: list[dict]) -> bool:
         rows = [r for r in app.api.templates() if isinstance(r, dict) and str(r.get("id")) == str(template_id)]
         if len(rows) != 1 or not rows[0].get("code"):
             return False
-        detail = app.api.template(rows[0]["code"])
-    except SpeedianceError:
+        code = rows[0]["code"]
+        detail = app.api.template(code)
+    except (SpeedianceError, TypeError, ValueError, OverflowError):
         return False  # The hint is optional; the completed-session data remains useful.
-    if not isinstance(detail, dict) or str(detail.get("id")) != str(template_id):
+    if not isinstance(detail, dict) or str(detail.get("id")) != str(template_id) or detail.get("code") != code:
         return False
     updated = _session_time(detail.get("updateTime"))
     if not updated or not created <= updated <= created + WRITEBACK_SLACK:

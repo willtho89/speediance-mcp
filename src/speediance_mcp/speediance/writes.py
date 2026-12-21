@@ -52,15 +52,16 @@ ACTION_WRITE_FIELDS = (
 def _int(value, default=0) -> int:
     try:
         return int(float(value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
 def _float(value) -> float | None:
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        value = float(value)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return value if math.isfinite(value) else None
 
 
 def _csv(value) -> list[str]:
@@ -330,9 +331,13 @@ def wire_body(body: dict, unit: str) -> dict:
 
 
 def _scale_weight(value: str) -> str:
-    text = format(Decimal(value) * Decimal(str(KG_LB_SCALE)), "f")
-    whole, _, fraction = text.partition(".")
-    return f"{whole}.{fraction.rstrip('0').ljust(2, '0')}"
+    scaled = Decimal(value) * Decimal(str(KG_LB_SCALE))
+    if not scaled:
+        return "0"
+    if scaled.adjusted() < -6:
+        return str(scaled.normalize())  # avoid expanding a very small exponent into a long CSV token
+    text = format(scaled, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
 
 
 def stored_actions(detail: dict) -> list[dict]:
@@ -358,7 +363,7 @@ def stored_capacity(action: dict) -> float:
     return sum(int(c) * float(w) for c, w in zip(_csv(action.get("setsAndReps")), _csv(action.get("weights"))))
 
 
-def preserve_action(action: dict, *, group_id: int, kind: str) -> dict:
+def preserve_action(action: dict, *, group_id: int, kind: str, unit: str) -> dict:
     """Copy the writable prescription, never read-side metadata or synthesized set defaults."""
     counts = _csv(action.get("setsAndReps"))
     if not counts or not all(c.isascii() and c.isdigit() and int(c) > 0 for c in counts):
@@ -378,6 +383,9 @@ def preserve_action(action: dict, *, group_id: int, kind: str) -> dict:
     weights = _csv(action.get("weights"))
     if (kind == "reps" or weights) and (len(weights) != len(counts) or any(stored_number(v) is None for v in weights)):
         raise ValueError("stored weights are missing or invalid")
+    if kind == "reps" and unit == "kg" and _int(preset) <= 0:
+        for number, weight in enumerate(weights, 1):
+            _kg_load(float(weight), number)  # a re-save would otherwise knowingly truncate it
     for key in ("counterweight", "counterweight2"):
         if action.get(key) is not None and not isinstance(action[key], (str, int, float)):
             raise ValueError(f"stored {key} cannot be preserved safely")
@@ -385,7 +393,8 @@ def preserve_action(action: dict, *, group_id: int, kind: str) -> dict:
         raise ValueError("stored RM/counterweight2 is incomplete")
     stored_capacity(action)
     output = {key: action[key] for key in ACTION_WRITE_FIELDS if key in action}
-    output.setdefault("groupId", group_id)
+    if output.get("groupId") in (None, "", 0, "0"):
+        output["groupId"] = group_id
     return output
 
 
@@ -409,7 +418,9 @@ def matches_prescription(action: dict, spec: dict, original: dict) -> bool:
         if spec["kind"] == "reps":
             if s.get("rm") != r.get("rm"):
                 return False
-            if r.get("rm") is None and not _same_load(s["weight"], r["weight"]):
+            # get_workout's legacy response projects missing weights to zero. A match here must
+            # pass preserve_action's raw validation before it can be re-posted.
+            if r.get("rm") is None and not _same_load(s["weight"] or 0.0, r["weight"]):
                 return False
     completion = spec.get("selectCompletionMethod")
     return completion is None or _csv(completion) == (_csv(action.get("selectCompletionMethod")) or ["1"] * len(stored))
@@ -519,7 +530,8 @@ def verify(body: dict, stored: dict | None) -> list[str]:
                 problems.append(f"{label}: {desc} sent {s.get(key)} but stored {g.get(key)}")
         sent_w = [_float(x) for x in _csv(s.get("weights"))]
         got_w = [_float(x) for x in _csv(g.get("weights"))]
-        if rm_profile is None and (got_w or any(sent_w)):
+        timed = _csv(s.get("countType")) == ["2"] * count or _csv(s.get("completionMethod")) == ["2"] * count
+        if rm_profile is None and (got_w or sent_w and (not timed or any(sent_w))):
             if len(sent_w) != len(got_w) or any(not _same_load(a, b) for a, b in zip(sent_w, got_w)):
                 problems.append(f"{label}: weights sent {s.get('weights')} but stored {g.get('weights')}")
         if str(s.get("templatePresetId")) != str(g.get("templatePresetId")):
@@ -527,3 +539,27 @@ def verify(body: dict, stored: dict | None) -> list[str]:
         if g.get("groupId") is not None and str(s.get("groupId")) != str(g["groupId"]):
             problems.append(f"{label}: group sent {s.get('groupId')} but stored {g['groupId']}")
     return problems
+
+
+def rounded_loads(body: dict, stored: dict | None, *, unit: str) -> list[str]:
+    """Explain apparent whole-kg truncations, without treating them as successful verification."""
+    if unit != "kg":
+        return []
+    sent = body["actionLibraryList"]
+    got = sorted((stored or {}).get("actionLibraryList") or [], key=lambda a: a.get("sort") or 0)
+    if len(sent) != len(got):
+        return []
+    notes = []
+    for number, (s, g) in enumerate(zip(sent, got), 1):
+        if _int(s.get("templatePresetId")) > 0 or str(s["actionLibraryId"]) != str(g.get("actionLibraryId")):
+            continue
+        asked, saved = _csv(s.get("weights")), _csv(g.get("weights"))
+        if len(asked) != len(saved):
+            continue
+        for index, (a, b) in enumerate(zip(asked, saved), 1):
+            expected, actual = _float(a), _float(b)
+            if expected is not None and actual is not None and expected - actual > FLOAT_DRIFT:
+                if _same_load(actual, math.floor(expected)):
+                    label = g.get("title") or f"exercise {number}"
+                    notes.append(f"{label}, set {index}: asked {expected:g} kg, saved {actual:g} kg")
+    return notes

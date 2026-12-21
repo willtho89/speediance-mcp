@@ -382,7 +382,7 @@ class TestSetModesAndKgWrites(unittest.TestCase):
         self.assertTrue(got["verified"], got.get("mismatches"))
         action = store.posts[0]["actionLibraryList"][0]
         self.assertEqual((action["templatePresetId"], action["sportMode"]), (-1, "1,2,3"))
-        self.assertEqual(action["weights"], "44.00,48.40,15.40")
+        self.assertEqual(action["weights"], "44,48.4,15.4")
         read = workouts.get_workout(app, got["code"])["exercises"][0]
         self.assertEqual(read["presetName"], "Customize")
         self.assertEqual([(s["weight"], s["mode"]) for s in read["sets"]],
@@ -396,6 +396,21 @@ class TestSetModesAndKgWrites(unittest.TestCase):
         self.assertTrue(got["verified"], got.get("mismatches"))
         read = workouts.get_workout(app, got["code"])["exercises"][0]
         self.assertEqual([s["weight"] for s in read["sets"]], [8.5, 7.5, 9.5, 0.5])
+
+    def test_kg_truncation_is_reported_but_not_verified(self):
+        store = TemplateStore(kg_server=True)
+        routes = store.routes()
+        def truncated(request):
+            store.save(request)
+            code = store.rows[-1]["code"]
+            store.details[code]["actionLibraryList"][0]["weights"] = "8"
+            return True
+        routes[("POST", fx.SAVE_TEMPLATE_PATH)] = truncated
+        app, _ = make_app(self, routes, creds=KG_CREDS)
+        sets = [{"reps": 12, "weight": 8.5}]
+        got = workouts.create_workout(app, "Raise", [{"name": "bent over row", "sets": sets}])
+        self.assertFalse(got["verified"])
+        self.assertIn("asked 8.5 kg, saved 8 kg", got["roundedLoads"][0])
 
     def test_kg_off_grid_load_is_refused_before_any_write(self):
         store = TemplateStore(kg_server=True)
@@ -423,7 +438,7 @@ class TestSetModesAndKgWrites(unittest.TestCase):
         got = workouts.update_workout(app, "a" * 24, name="Pull Day v2")
         self.assertTrue(got["verified"], got.get("mismatches"))
         action = store.posts[0]["actionLibraryList"][0]
-        self.assertEqual((action["templatePresetId"], action["sportMode"], action["weights"]), (-1, "1,3", "66.00,88.00"))
+        self.assertEqual((action["templatePresetId"], action["sportMode"], action["weights"]), (-1, "1,3", "66,88"))
 
     def test_bad_mode_writes_nothing(self):
         store = TemplateStore()
@@ -491,13 +506,22 @@ class TestExactPreservation(unittest.TestCase):
                          {k: v for k, v in before.items() if k not in ("sort", "title")})
 
     def test_rename_keeps_legacy_direct_zero_and_precision(self):
-        store, _ = self.set_up_store(kg=True)
+        store, _ = self.set_up_store()
         store.details["a" * 24]["actionLibraryList"][0].update(templatePresetId=-1, weights="0,37.125",
                                                                counterweight2="", counterweight="")
-        app, _ = make_app(self, store.routes(), creds=KG_CREDS)
+        app, _ = make_app(self, store.routes())
         result = workouts.update_workout(app, "a" * 24, name="New name")
         self.assertTrue(result["verified"], result.get("mismatches"))
         self.assertEqual(workouts.get_workout(app, result["code"])["exercises"][0]["sets"][1]["weight"], 37.125)
+
+    def test_rename_refuses_stored_kg_direct_load_that_would_be_truncated(self):
+        store, _ = self.set_up_store(kg=True)
+        store.details["a" * 24]["actionLibraryList"][0].update(templatePresetId=-1, weights="0,37.5",
+                                                               counterweight2="", counterweight="")
+        app, fake = make_app(self, store.routes(), creds=KG_CREDS)
+        with self.assertRaisesRegex(ToolError, "whole kg"):
+            workouts.update_workout(app, "a" * 24, name="New name")
+        self.assertEqual(fake.calls("POST", fx.SAVE_TEMPLATE_PATH), [])
 
     def test_reordered_round_trip_keeps_unedited_prescription(self):
         store, before = self.set_up_store(kg=True)
@@ -533,6 +557,15 @@ class TestExactPreservation(unittest.TestCase):
         app, fake = make_app(self, store.routes())
         with self.assertRaisesRegex(ToolError, "no detail"):
             workouts.update_workout(app, "a" * 24, exercises=PUSH[:1])
+        self.assertEqual(fake.calls("POST", fx.SAVE_TEMPLATE_PATH), [])
+
+    def test_round_trip_cannot_silently_replace_a_missing_stored_weight_with_zero(self):
+        store = TemplateStore()
+        store.details["a" * 24]["actionLibraryList"][0]["weights"] = "30,"
+        app, fake = make_app(self, store.routes())
+        current = workouts.get_workout(app, "a" * 24)["exercises"]
+        with self.assertRaisesRegex(ToolError, "stored weights"):
+            workouts.update_workout(app, "a" * 24, exercises=current)
         self.assertEqual(fake.calls("POST", fx.SAVE_TEMPLATE_PATH), [])
 
     def test_invalid_integer_fields_do_not_reach_post(self):

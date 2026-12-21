@@ -10,8 +10,8 @@ from ..speediance.api import InvalidCoursePlan, PlanNotFound
 from ..speediance.client import Rejected
 from ..speediance.course import course_actions, group_id, read_course
 from ..speediance.writes import (
-    build_template, matches_prescription, mode_name, preserve_action, read_template, rm_preset_for, sets_for_kind,
-    stored_actions, stored_number, validate_sets, verify,
+    build_template, matches_prescription, mode_name, preserve_action, read_template, rm_preset_for, rounded_loads,
+    sets_for_kind, stored_actions, stored_number, validate_sets, verify,
 )
 from ._common import resolve_group
 
@@ -119,11 +119,11 @@ def _completion_csv(value, count: int, number: int) -> str | None:
     return ",".join(values)
 
 
-def _preserved(action: dict, item: dict) -> dict:
+def _preserved(action: dict, item: dict, unit: str) -> dict:
     try:
         if action.get("groupId") not in (None, "", 0, "0", item["groupId"], str(item["groupId"])):
             raise ValueError("stored exercise group contradicts its variant")
-        return preserve_action(action, group_id=item["groupId"], kind=item["kind"])
+        return preserve_action(action, group_id=item["groupId"], kind=item["kind"], unit=unit)
     except ValueError as exc:
         raise ToolError(f"Can't safely keep '{item['name']}' ({exc}); pass the full exercises list with "
                         "a replacement for this movement instead.") from None
@@ -172,7 +172,7 @@ def _resolve_specs(app, exercises, unused: list[dict] | None = None) -> list[dic
             spec["selectCompletionMethod"] = _completion_csv(exercise.get("selectCompletionMethod"), len(sets), number)
             matches = [a for a in candidates if matches_prescription(a, spec, exercise)]
             if matches:
-                preserved = [_preserved(a, item) for a in matches]
+                preserved = [_preserved(a, item, app.api.unit) for a in matches]
                 if any(a != preserved[0] for a in preserved[1:]):
                     raise ToolError(f"{item['name']}: ambiguous stored movements; can't safely preserve their settings.")
                 spec["storedAction"] = preserved[0]
@@ -196,7 +196,7 @@ def _specs_from_stored(app, actions: list[dict]) -> list[dict]:
                             "it's no longer in the library. "
                             "Pass the full exercises list instead.")
         item = summarize_exercise(raw, names)
-        specs.append({**item, "storedAction": _preserved(action, item)})
+        specs.append({**item, "storedAction": _preserved(action, item, app.api.unit)})
     return specs
 
 
@@ -227,12 +227,16 @@ def _fact_guard(app) -> dict:
 
 
 def _verified(app, body: dict, row: dict) -> dict:
-    mismatches = verify(body, app.api.template(row["code"]))
+    stored = app.api.template(row["code"])
+    mismatches = verify(body, stored)
     out = {"id": row.get("id"), "code": row.get("code"), "name": row.get("name"),
            "verified": not mismatches, "exercises": len(body["actionLibraryList"])}
     if mismatches:
         out["mismatches"] = mismatches
         out["warning"] = "The saved template doesn't match what was sent — check it in the Speediance app before training."
+        rounding = rounded_loads(body, stored, unit=app.api.unit)
+        if rounding:
+            out["roundedLoads"] = rounding
     return out
 
 

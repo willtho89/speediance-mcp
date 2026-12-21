@@ -267,3 +267,17 @@ class TestModeHint(unittest.TestCase):
         got = sessions.get_session_detail(app, 5002)
         self.assertEqual(got["exercises"][0]["sets"], 3)
         self.assertNotIn("modeHintNote", got)
+
+    def test_bad_optional_history_refresh_does_not_hide_the_session(self):
+        app = self.app_with()
+        history_index = app.api.history_index
+
+        def malformed(refresh=False):
+            if refresh:
+                raise ValueError("bad session ID in refreshed history")
+            return history_index()
+
+        app.api.history_index = malformed
+        got = sessions.get_session_detail(app, 5002)
+        self.assertEqual(got["exercises"][0]["sets"], 3)
+        self.assertNotIn("modeHintNote", got)
