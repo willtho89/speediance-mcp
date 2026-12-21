@@ -1,8 +1,14 @@
 # Maintainer release checks
 
-Normal pushes and pull requests run the Python matrix, check the wheel and sdist, and build and
-smoke AMD64 and ARM64 containers on native runners without publishing anything. The container smoke uses an isolated volume and no network: it exercises MCP
-stdio, seeds synthetic credentials, checks persistence and confirms the HTTP OAuth gate locally.
+Normal pushes and pull requests run the required Linux and Windows matrix (Python 3.10–3.14),
+check the wheel and sdist, and build and smoke AMD64 and ARM64 containers on native runners
+without publishing anything. The container smoke uses an isolated volume and no network: it exercises
+MCP stdio, seeds synthetic credentials, checks persistence and confirms the HTTP OAuth gate locally.
+
+The separate Apple Silicon workflow runs the same Python matrix and stdio smoke on `macos-latest`
+for pull requests and pushes to `main`. It is not called by the release workflow and should not be
+configured as a required check. Report runner delays or cancellations separately from test results;
+investigate actual macOS test failures before releasing.
 
 Do not enable image publishing until the destination repository, workflow permissions and release
 path have been approved. A maintainer must configure the `ghcr-release` GitHub Actions environment

@@ -597,8 +597,13 @@ python3 -m venv .venv
 .venv/bin/python -m unittest discover -s tests -t . -v
 ```
 
-Tests are offline and use synthetic data only. Maintainers can run this manual check against a real account
-before a release:
+Tests are offline and use synthetic data only. Release CI tests Python 3.10–3.14 on Linux and Windows,
+checks the wheel and sdist, and builds and smokes native AMD64 and ARM64 containers. A separate
+Apple Silicon workflow runs the same Python tests and installed stdio smoke for pull requests and
+pushes to `main`. Its results are visible in Actions; macOS runner availability does not gate a release.
+Investigate actual macOS test failures before releasing. See [the maintainer release checks](docs/releasing.md).
+
+Maintainers can run this manual check against a real account before a release:
 
 - sign in and run `get_athlete_snapshot`;
 - create, verify and delete a throwaway workout;
