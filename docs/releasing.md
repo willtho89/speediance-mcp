@@ -20,6 +20,12 @@ pushing it. Only the publisher job can write packages. It pushes a version tag, 
 Treat published version tags as immutable; if that tag already exists in GHCR, stop rather than
 reusing it.
 
+The publisher retains the exact smoked image, its compressed-archive SHA-256 and its local image
+ID as a separate Actions artifact for 30 days. To check a downloaded artifact, run
+`sha256sum -c speediance-image.sha256`, then `docker load -i speediance-image.tar.gz` and compare
+`docker image inspect --format '{{.Id}}' IMAGE` with `speediance-image.id`. This does not grant
+registry access or change package visibility; compare the registry digest independently.
+
 For an approved published version, set `SPEEDIANCE_IMAGE=ghcr.io/OWNER/REPOSITORY:VERSION` and run
 `docker compose pull` instead of building from source. Use the same image reference and Compose
 project name for subsequent commands, and pin the published digest where immutable deployment

@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+from datetime import date as calendar_date
 from typing import Annotated
 
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
 from ..speediance.api import CatalogPageError
-from ..speediance.client import SpeedianceError
+from ..speediance.client import AuthExpired, SpeedianceError
 from ._common import parse_date
 from .workouts import _row_by_code
 
@@ -21,9 +22,13 @@ def _reserve(app, date: str, code: str, status: int) -> dict:
 def _booked_courses(app, date: str) -> list[dict]:
     bookings = []
     for day in app.api.calendar(date[:7], require_list=True):
-        if not isinstance(day, dict):
-            raise SpeedianceError("Speediance returned an invalid calendar day.")
-        if day.get("date") != date:
+        try:
+            day_text = day["date"]
+            if calendar_date.fromisoformat(day_text).isoformat() != day_text:
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            raise SpeedianceError("Speediance returned an invalid calendar day.") from None
+        if day_text != date:
             continue
         entries = day.get("trainingPlanList")
         if entries is None:
@@ -49,10 +54,12 @@ def _reserve_course(app, date: str, code: str, add: bool) -> dict:
         if row is None:
             raise ToolError(f"No course {code!r} is booked on {date}. Check get_calendar.")
         name = row.get("title")
+    existing_id = None if add else str(row["courseReservationId"])
     if not app.api.reserve_course(date, code, int(add)):
         raise ToolError(f"Speediance did not accept the course {'booking' if add else 'removal'} for {date}.")
     try:
-        present = any(r.get("code") == code for r in _booked_courses(app, date))
+        present = any(r.get("code") == code or (not add and str(r["courseReservationId"]) == existing_id)
+                      for r in _booked_courses(app, date))
     except SpeedianceError as exc:
         raise ToolError("Speediance accepted the request, but the calendar could not confirm the change. "
                         "Check the Speediance app before retrying.") from exc
@@ -148,7 +155,6 @@ def browse_programs(app, query: str = "", program_id: int = 0,
     needle = str(query or "").lower().strip()
     try:
         programs = app.api.programs()
-        courses = app.api.courses() if needle else []
     except CatalogPageError as exc:
         raise ToolError(str(exc)) from exc
     rows = []
@@ -162,6 +168,12 @@ def browse_programs(app, query: str = "", program_id: int = 0,
     end = offset + limit
     result = {"count": len(rows), "programs": rows[offset:end], "nextOffset": _next_offset(len(rows), end)}
     if needle:
+        try:
+            courses = app.api.courses()
+        except AuthExpired:
+            raise
+        except (CatalogPageError, SpeedianceError):
+            return {**result, "courseSearchError": "Could not read the course catalog. The program results are complete."}
         matches = []
         for course in courses:
             categories = _categories(course)

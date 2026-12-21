@@ -65,6 +65,26 @@ class TestCalendarTools(unittest.TestCase):
             calendar.unschedule_workout(app, date, course_code="course")
         self.assertEqual(len(fake.calls("POST", path)), 1)
 
+    def test_removal_is_not_confirmed_if_reservation_id_remains_without_code(self):
+        date = "2026-09-11"
+        old_row = {"courseReservationId": 42, "isReservation": True, "code": "course"}
+        fresh_row = {"courseReservationId": "42", "isReservation": True}
+        rows = iter([[{"date": date, "trainingPlanList": [row]}] for row in (old_row, fresh_row)])
+        app, fake = make_app(self, {("GET", "/api/app/v5/trainingCalendar/monthNew"): lambda _: next(rows),
+                                    ("POST", "/api/app/courseReservation"): True})
+        self.assertFalse(calendar.unschedule_workout(app, date, course_code="course")["verified"])
+        self.assertEqual(len(fake.calls("POST", "/api/app/courseReservation")), 1)
+
+    def test_removal_is_not_verified_from_calendar_day_without_date(self):
+        date = "2026-09-11"
+        old = [{"date": date, "trainingPlanList": [{"courseReservationId": 42, "isReservation": True, "code": "course"}]}]
+        rows = iter([old, [{}]])
+        app, fake = make_app(self, {("GET", "/api/app/v5/trainingCalendar/monthNew"): lambda _: next(rows),
+                                    ("POST", "/api/app/courseReservation"): True})
+        with self.assertRaisesRegex(ToolError, "Check the Speediance app before retrying"):
+            calendar.unschedule_workout(app, date, course_code="course")
+        self.assertEqual(len(fake.calls("POST", "/api/app/courseReservation")), 1)
+
     def test_schedule_and_unschedule(self):
         app, fake = make_app(self)
         got = calendar.schedule_workout(app, "2026-09-01", "a" * 24)

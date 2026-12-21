@@ -323,11 +323,13 @@ Use Docker Engine with Docker Compose v2. Fetch the version's Compose file, then
 
 ```sh
 curl -fsSLo compose.yaml https://raw.githubusercontent.com/willtho89/speediance-mcp/v0.2.0/compose.yaml
-export SPEEDIANCE_IMAGE=ghcr.io/willtho89/speediance-mcp:v0.2.0
-docker compose pull
+printf '%s\n' 'SPEEDIANCE_IMAGE=ghcr.io/willtho89/speediance-mcp:v0.2.0' > speediance-compose.env
+docker compose --env-file speediance-compose.env pull
 ```
 
-Alternatively, clone the version tag and run `docker compose build` in the checkout. Then sign in
+Reuse `--env-file speediance-compose.env` for every Compose invocation when using the downloaded
+image (including the MCP client). Alternatively, clone the version tag and run `docker compose
+build` in the checkout. Then sign in
 interactively (choose your own region, units and unused slot):
 
 ```sh
@@ -344,7 +346,8 @@ native server and copy its data into `/data`, preserving private permissions and
 container user. Don't use the same credentials concurrently from two deployments.
 
 For a trusted local MCP client, set the command to `docker` and the arguments to
-`["compose", "-f", "/absolute/path/to/compose.yaml", "run", "--rm", "--no-deps", "-T", "speediance"]`.
+`["compose", "--env-file", "/absolute/path/to/speediance-compose.env", "-f", "/absolute/path/to/compose.yaml", "run", "--rm", "--no-deps", "-T", "speediance"]`
+(omit `--env-file` and its path for a locally built image).
 `-T` is required for JSON-RPC on stdio. This option is for a local user already authorized to use
 Docker; don't give Docker access to a networked coach just to use this option. Compose does not
 mount the Docker socket or publish any ports.
@@ -368,12 +371,13 @@ curl -fsSLo compose.private.yaml https://raw.githubusercontent.com/willtho89/spe
 printf '%s\n' check_connection browse_programs get_planned_session > speediance-tools.txt
 SPEEDIANCE_PRIVATE_URL=https://speediance.coach.example \
   SPEEDIANCE_TOOL_ALLOWLIST=./speediance-tools.txt \
-  docker compose -f compose.yaml -f compose.private.yaml up -d --no-build
+  docker compose --env-file speediance-compose.env -f compose.yaml -f compose.private.yaml up -d --no-build
 ```
 
 Configure the private proxy to forward the origin's routes to `http://speediance:8765`, preserving
-the original Host header, overwriting any client-supplied `X-Real-IP`, and streaming without buffering. Rate-limit OAuth requests at
-the proxy. Set `SPEEDIANCE_COACH_REDIRECT_HOST` to the coach's exact redirect hostname if it is not
+the original Host header and streaming without buffering. Rate-limit OAuth requests **per client**
+at that proxy: the server treats a non-loopback Docker proxy as one peer and does not trust its
+`X-Real-IP` header. Set `SPEEDIANCE_COACH_REDIRECT_HOST` to the coach's exact redirect hostname if it is not
 already allowed. Use `https://speediance.coach.example/mcp` in the coach's Streamable HTTP MCP
 configuration. The coach must support this server's OAuth flow; it does not need the Docker socket,
 the data volume or a copy of the Speediance password. HTTP retains the existing OAuth requirement
@@ -569,7 +573,7 @@ It holds `credentials.json` (your token, and your password unless you signed in 
 by you; on Windows it relies on your user profile folder's permissions. Delete the folder to erase everything.
 Set `SPEEDIANCE_MCP_HOME` to use a different folder.
 
-Nothing is sent anywhere except Speediance's own servers. Requests are paced at one per second.
+Upstream API requests go directly to Speediance and are paced at one per second.
 
 ## Security notes
 
@@ -581,8 +585,9 @@ Nothing is sent anywhere except Speediance's own servers. Requests are paced at 
 - **One session per client type.** Speediance signs out whoever last used the same client type. With the
   default `bike` type (or `nano`), this server doesn't share a slot with your phone or your Gym Monster —
   see [Choose a client type](#choose-a-client-type-so-you-dont-get-signed-out-of-your-phone-or-your-machine).
-- **Nothing is sent anywhere but Speediance.** No telemetry, no third-party services; tokens and passwords are
-  never logged.
+- **Your client sees tool results.** The server doesn't send telemetry or mirror workouts elsewhere.
+  Requested training, coaching and health results are returned to the connected MCP client. If the
+  client uses a hosted service, its handling of those results is governed by that service.
 
 ## Development
 

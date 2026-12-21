@@ -129,15 +129,14 @@ def _set_side(raw: dict, number: int) -> int | None:
     return int(as_float) or None
 
 
-def _set_mode(raw: dict, number: int) -> int:
-    """A set's sportMode code: a name from SET_MODES, or a positive code as get_workout returns an
-    unknown one. Missing -> 1 (standard)."""
+def _set_mode(raw: dict, number: int, *, matching: bool) -> int:
+    """Parse known modes for writes; a stored unknown code can only be matched, not invented."""
     value = raw.get("mode")
     if value is None:
         return 1
     if isinstance(value, str) and value.strip().lower() in SET_MODES:
         return SET_MODES[value.strip().lower()]
-    if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 99:
+    if type(value) is int and (value in MODE_NAMES or matching and value > 0):
         return value
     raise ValueError(f"set {number}: mode must be one of {', '.join(SET_MODES)}")
 
@@ -205,7 +204,7 @@ def validate_sets(kind: str, sets, default_rest: int = 60, *, unit: str | None =
         if not isinstance(raw, dict):
             raise ValueError(f"set {number} must be an object")
         side = _set_side(raw, number)
-        mode = _set_mode(raw, number)
+        mode = _set_mode(raw, number, matching=matching)
         rest_value = raw.get("rest", raw.get("rest_seconds"))
         rest = default_rest if rest_value is None else _whole({"rest": rest_value}, "rest", number)
         if not 0 <= rest <= 600:
@@ -393,6 +392,13 @@ def preserve_action(action: dict, *, group_id: int, kind: str, unit: str) -> dic
         raise ValueError("stored RM/counterweight2 is incomplete")
     stored_capacity(action)
     output = {key: action[key] for key in ACTION_WRITE_FIELDS if key in action}
+    rest, rest2 = _csv(action.get("breakTime")), _csv(action.get("breakTime2"))
+    if not (rest or rest2):
+        raise ValueError("stored rest is missing")
+    if not rest:
+        output["breakTime"] = ",".join(rest2)
+    if not rest2:
+        output["breakTime2"] = ",".join(rest)
     if output.get("groupId") in (None, "", 0, "0"):
         output["groupId"] = group_id
     return output
@@ -404,6 +410,13 @@ def matches_prescription(action: dict, spec: dict, original: dict) -> bool:
     stored = read_template({"actionLibraryList": [action]})["exercises"][0]["sets"]
     if len(stored) != len(requested):
         return False
+    stored_preset = _int(action.get("templatePresetId"))
+    if stored_preset > 0 and spec.get("rmPreset") is None:
+        # A plain weight prescription is Customize. Only a pinned get_workout roundtrip
+        # explicitly retaining the same preset may carry opaque positive-preset metadata.
+        variant = original.get("actionLibraryId", original.get("action_library_id"))
+        if str(variant) != str(action.get("actionLibraryId")) or str(original.get("presetId")) != str(stored_preset):
+            return False
     if spec.get("rmPreset") is not None and original.get("rm_preset") not in (None, ""):
         if _int(action.get("templatePresetId")) != spec["rmPreset"]:
             return False
@@ -519,8 +532,9 @@ def verify(body: dict, stored: dict | None) -> list[str]:
         count = len(_csv(s["setsAndReps"]))
         for key, desc, default in fields:
             sent_parts, got_parts = _csv(s.get(key)), _csv(g.get(key))
-            if key == "breakTime" and not got_parts and sent_parts == _csv(s.get("breakTime2")):
-                got_parts = _csv(g.get("breakTime2"))  # older detail omits the duplicate rest field
+            other_rest = {"breakTime": "breakTime2", "breakTime2": "breakTime"}.get(key)
+            if other_rest and not got_parts and sent_parts == _csv(s.get(other_rest)):
+                got_parts = _csv(g.get(other_rest))  # older detail omits the duplicate rest field
             if key in ("completionMethod", "countType") and _csv(s.get("level")) not in ([], ["0"] * count):
                 default = "2"  # legacy Vita details omit these when using the ordinary timed mode
             if default is not None:

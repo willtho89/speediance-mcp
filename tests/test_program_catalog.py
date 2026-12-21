@@ -23,6 +23,15 @@ def pages(rows):
 
 
 class TestPagination(unittest.TestCase):
+    def test_course_feed_failure_does_not_hide_existing_program_matches(self):
+        app, _ = make_app(self, {("GET", PROGRAMS): [{"id": 77, "name": "Strength"}],
+                                 ("GET", COURSES): {"unexpected": []}})
+        result = browse_programs(app, "strength")
+        self.assertEqual(result["count"], 1)
+        self.assertEqual(result["programs"][0]["id"], 77)
+        self.assertIn("courseSearchError", result)
+        self.assertNotIn("courseCount", result)
+
     def test_programs_continue_past_both_previous_caps(self):
         app, fake = make_app(self, {("GET", PROGRAMS): pages([
             {"id": i, "name": f"Program {i}"} for i in range(1, 212)

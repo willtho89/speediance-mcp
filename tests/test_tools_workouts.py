@@ -69,6 +69,51 @@ PUSH = [{"name": "bent over row", "sets": [{"reps": 8, "weight": 50}, {"reps": 8
 
 
 class TestWorkoutTools(unittest.TestCase):
+    def test_rename_sends_both_rest_fields_from_legacy_prescription(self):
+        store = TemplateStore()
+        app, _ = make_app(self, store.routes())
+        workouts.update_workout(app, "a" * 24, name="Renamed")
+        action, = store.posts[0]["actionLibraryList"]
+        self.assertEqual((action.get("breakTime"), action.get("breakTime2")), ("60,60", "60,60"))
+
+    def test_rename_refuses_missing_rest_or_partial_exercise_list(self):
+        for issue in ("rest", "count"):
+            store = TemplateStore()
+            if issue == "rest":
+                store.details["a" * 24]["actionLibraryList"][0].pop("breakTime2")
+            else:
+                store.rows[0]["actionNum"] = 2
+            app, _ = make_app(self, store.routes())
+            with self.subTest(issue=issue), self.assertRaises(ToolError):
+                workouts.update_workout(app, "a" * 24, name="Renamed")
+            self.assertEqual(store.posts, [])
+
+    def test_explicit_matched_direct_load_uses_customize_not_legacy_preset(self):
+        store = TemplateStore()
+        store.details["a" * 24]["actionLibraryList"][0]["templatePresetId"] = 1
+        app, _ = make_app(self, store.routes())
+        workouts.update_workout(app, "a" * 24, exercises=[{"group_id": 321, "sets": [
+            {"reps": 12, "weight": 30}, {"reps": 10, "weight": 40}]}])
+        self.assertEqual(store.posts[0]["actionLibraryList"][0]["templatePresetId"], -1)
+
+    def test_unknown_mode_is_not_posted_for_a_new_set(self):
+        store = TemplateStore()
+        app, _ = make_app(self, store.routes())
+        with self.assertRaisesRegex(ToolError, "mode must be"):
+            workouts.create_workout(app, "New", [{"group_id": 321, "sets": [{"reps": 8, "weight": 30, "mode": 99}]}])
+        self.assertEqual(store.posts, [])
+
+    def test_update_does_not_verify_detail_from_a_different_template(self):
+        store = TemplateStore()
+        routes = store.routes()
+        path = ("GET", fx.TEMPLATE_DETAIL_PATH)
+        original = routes[path]
+        routes[path] = lambda r: ({**original(r), "id": 98765} if store.posts else original(r))
+        app, _ = make_app(self, routes)
+        result = workouts.update_workout(app, "a" * 24, name="Renamed")
+        self.assertFalse(result["verified"])
+        self.assertIn("id", " ".join(result["mismatches"]))
+
     def test_list_and_get(self):
         store = TemplateStore()
         app, _ = make_app(self, store.routes())

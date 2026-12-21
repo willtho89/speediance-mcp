@@ -239,13 +239,28 @@ def _fact_guard(app) -> dict:
 
 def _verified(app, body: dict, row: dict) -> dict:
     stored = app.api.template(row["code"])
-    mismatches = verify(body, stored)
+    mismatches = []
+    if isinstance(stored, dict):
+        for field in ("code", "id"):
+            if stored.get(field) is not None and row.get(field) is not None and str(stored[field]) != str(row[field]):
+                mismatches.append(f"Saved detail has a different template {field} than the listed row.")
+    else:
+        mismatches.append("Speediance returned no usable template detail after saving.")
+    identities_match = not mismatches
+    if identities_match:
+        try:
+            mismatches.extend(verify(body, stored))
+        except (AttributeError, TypeError, ValueError):
+            mismatches.append("Speediance returned a malformed template prescription after saving.")
     out = {"id": row.get("id"), "code": row.get("code"), "name": row.get("name"),
            "verified": not mismatches, "exercises": len(body["actionLibraryList"])}
     if mismatches:
         out["mismatches"] = mismatches
         out["warning"] = "The saved template doesn't match what was sent — check it in the Speediance app before training."
-        rounding = rounded_loads(body, stored, unit=app.api.unit)
+        try:
+            rounding = rounded_loads(body, stored, unit=app.api.unit) if identities_match else []
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            rounding = []
         if rounding:
             out["roundedLoads"] = rounding
     return out
@@ -313,6 +328,8 @@ def update_workout(app, template_id: str | int, name: str | None = None, exercis
         unused = stored_actions(detail)
     except ValueError as exc:
         raise ToolError(f"Can't safely update template {template_id!r}: {exc}.") from None
+    if exercises is None and row.get("actionNum") is not None and str(row["actionNum"]) != str(len(unused)):
+        raise ToolError("The template detail and list disagree on the number of exercises. Fetch it again before renaming.")
     specs = _specs_from_stored(app, unused) if exercises is None else _resolve_specs(app, exercises, unused)
     avoided = _avoided_flags(app, specs)
     # Only a newly-supplied name is cleaned/validated; an unchanged existing name (possibly

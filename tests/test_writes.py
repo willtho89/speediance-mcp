@@ -89,8 +89,12 @@ class TestValidate(unittest.TestCase):
 
     def test_modes(self):
         got = [s["mode"] for s in writes.validate_sets("reps", [
-            {"reps": 8, "weight": 5, "mode": m} for m in ("standard", "chain", "eccentric", 4)])]
-        self.assertEqual(got, [1, 2, 3, 4])  # an unknown stored code round-trips
+            {"reps": 8, "weight": 5, "mode": m} for m in ("standard", "chain", "eccentric", 3)])]
+        self.assertEqual(got, [1, 2, 3, 3])
+        old_set = {"reps": 8, "weight": 5, "mode": 4}
+        with self.assertRaisesRegex(ValueError, "mode must be"):
+            writes.validate_sets("reps", [old_set])
+        self.assertEqual(writes.validate_sets("reps", [old_set], matching=True)[0]["mode"], 4)
         for bad in ("negative", 0, True, 2.5, ""):
             with self.subTest(mode=bad), self.assertRaises(ValueError):
                 writes.validate_sets("reps", [{"reps": 8, "weight": 5, "mode": bad}])
