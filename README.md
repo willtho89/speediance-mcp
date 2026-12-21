@@ -1,5 +1,9 @@
 # speediance-mcp
 
+This is the [willtho89 fork](https://github.com/willtho89/speediance-mcp) of
+[labatt/speediance-mcp](https://github.com/labatt/speediance-mcp). It uses the same package,
+command and data paths. Fork releases are on GitHub, not PyPI. See the [changelog](CHANGELOG.md).
+
 A free, open-source [MCP](https://modelcontextprotocol.io) server that lets Claude read and manage your
 **Speediance Gym Monster** training: your session history, per-set logs, exercise progress, rowing stats,
 heart rate, custom workouts and schedule — plus off-machine training and a coaching memory of your goals,
@@ -88,12 +92,12 @@ The easiest way is **pipx**, which installs the command in its own isolated envi
 
 | OS | Install pipx | Install speediance-mcp |
 |---|---|---|
-| macOS | `brew install pipx && pipx ensurepath` | `pipx install git+https://github.com/labatt/speediance-mcp` |
-| Windows | `py -m pip install --user pipx && py -m pipx ensurepath` | `pipx install git+https://github.com/labatt/speediance-mcp` |
-| Linux | `python3 -m pip install --user pipx && python3 -m pipx ensurepath` | `pipx install git+https://github.com/labatt/speediance-mcp` |
+| macOS | `brew install pipx && pipx ensurepath` | `pipx install https://github.com/willtho89/speediance-mcp/releases/download/v0.2.0/speediance_mcp-0.2.0-py3-none-any.whl` |
+| Windows | `py -m pip install --user pipx && py -m pipx ensurepath` | `pipx install https://github.com/willtho89/speediance-mcp/releases/download/v0.2.0/speediance_mcp-0.2.0-py3-none-any.whl` |
+| Linux | `python3 -m pip install --user pipx && python3 -m pipx ensurepath` | `pipx install https://github.com/willtho89/speediance-mcp/releases/download/v0.2.0/speediance_mcp-0.2.0-py3-none-any.whl` |
 
-Open a new terminal after `ensurepath`. Alternatives: `uvx --from git+https://github.com/labatt/speediance-mcp speediance-mcp`,
-or `pip install git+https://github.com/labatt/speediance-mcp` inside a virtual environment.
+Open a new terminal after `ensurepath`, then check `speediance-mcp --version`. To use a regular
+virtual environment, run `python -m pip install` with the same wheel URL.
 
 ### Sign in
 
@@ -185,14 +189,14 @@ needs forward slashes or doubled backslashes — `"C:/Users/you/.local/bin/speed
 ```
 
 **With uvx instead of pipx** (sign in first with
-`uvx --from git+https://github.com/labatt/speediance-mcp speediance-mcp login`):
+`uvx --from git+https://github.com/willtho89/speediance-mcp@v0.2.0 speediance-mcp login`):
 
 ```json
 {
   "mcpServers": {
     "speediance": {
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/labatt/speediance-mcp", "speediance-mcp"]
+      "args": ["--from", "git+https://github.com/willtho89/speediance-mcp@v0.2.0", "speediance-mcp"]
     }
   }
 }
@@ -291,32 +295,51 @@ a different free slot if you run both.
 
 ## Upgrade and run in a container
 
-For a pipx installation, stop the MCP client and run `pipx upgrade speediance-mcp`. If you installed
-from an explicit Git ref, reinstall from the desired reviewed ref. Restart the client so it picks up
-the new process and tool schemas. Back up the entire data directory shown by `speediance-mcp status`
-with the server stopped. Store the backup privately: it contains credentials and coaching data.
+Stop the MCP client and back up the entire data directory shown by `speediance-mcp status`. Store
+the backup privately: it contains credentials and coaching data. `pipx upgrade speediance-mcp`
+would reuse the original install source, so switch sources explicitly:
+
+```sh
+pipx install --force https://github.com/willtho89/speediance-mcp/releases/download/v0.2.0/speediance_mcp-0.2.0-py3-none-any.whl
+speediance-mcp --version
+```
+
+In a virtual environment, use `python -m pip install --upgrade` and that same wheel URL. Restart
+the client; existing credentials and config need no migration or sign-in if still valid. To roll
+back, stop the client and reinstall the exact previous package (for the original snapshot shown
+here: `pipx install --force git+https://github.com/labatt/speediance-mcp@8956b013105edf0eac3e9565261c1b6aad6636e5`).
+Restore the private backup if you need the exact prior data state; this discards post-backup changes.
 The data paths and the default English names are unchanged. To localize Speediance content, run
 `speediance-mcp login --language de` (or `en`, `fr`, `es`, `it`, `ko`) with your usual region and
 client type. The saved setting takes precedence over `SPEEDIANCE_LANGUAGE`, and the system locale
 does not change it. Localized catalogs have separate caches. Existing unusable-equipment names are
-matched through stable accessory IDs; if a saved exclusion cannot be resolved, review it before
-planning. The server will not silently rewrite preferences.
+matched through stable accessory IDs. If a saved exclusion cannot be resolved in the selected
+language (including after switching back), the tools stop and ask you to review it. The server
+will not silently rewrite preferences or enable the affected gear.
 
 ### Container with local stdio
 
-From a checkout, use Docker Engine and Docker Compose v2 or newer:
+Use Docker Engine with Docker Compose v2. Fetch the version's Compose file, then pull the image:
 
 ```sh
-docker compose build
-docker compose run --rm --no-deps speediance login --region EU --unit kg
+curl -fsSLo compose.yaml https://raw.githubusercontent.com/willtho89/speediance-mcp/v0.2.0/compose.yaml
+export SPEEDIANCE_IMAGE=ghcr.io/willtho89/speediance-mcp:v0.2.0
+docker compose pull
+```
+
+Alternatively, clone the version tag and run `docker compose build` in the checkout. Then sign in
+interactively (choose your own region, units and unused slot):
+
+```sh
+docker compose run --rm --no-deps speediance login --region EU --unit kg --no-remember
 docker compose run --rm --no-deps speediance status
 ```
 
 Choose your own region, unit, and unused client type, as for a native install. The image runs as
 UID/GID `10001`, and a named volume keeps `/data` across container replacement. Don't use
 `docker compose down -v` unless you intend to delete that data. Use a fixed Compose project name
-if moving the checkout. For a bind mount, first make the directory writable by `10001:10001` with
-owner-only permissions; don't run the service as root. To migrate from a native install, stop the
+if moving the checkout. With a bind mount, make its host directory writable only by the chosen
+nonroot `SPEEDIANCE_UID` and `SPEEDIANCE_GID` (defaults `10001:10001`). To migrate from a native install, stop the
 native server and copy its data into `/data`, preserving private permissions and ownership for the
 container user. Don't use the same credentials concurrently from two deployments.
 
@@ -326,9 +349,12 @@ For a trusted local MCP client, set the command to `docker` and the arguments to
 Docker; don't give Docker access to a networked coach just to use this option. Compose does not
 mount the Docker socket or publish any ports.
 
-For a published build, use the same commands with `SPEEDIANCE_IMAGE` set to the reviewed GHCR
-version or digest and `docker compose pull` instead of `docker compose build`. See the
-[maintainer release checks](docs/releasing.md).
+The image includes `/opt/speediance/bin/python` with the installed distribution. To run your own
+stdio adapter, bind-mount its file read-only outside `/data`; set `entrypoint` to
+`["/opt/speediance/bin/python"]` and `command` to `["/opt/adapter.py"]` in a separate Compose
+override. Keep the adapter, tool restrictions and credentials outside this repository.
+
+Pin the verified GHCR digest for an immutable deployment. See the [maintainer release checks](docs/releasing.md).
 
 ### Private HTTPS for a self-hosted coach
 
@@ -338,18 +364,23 @@ user's browser on your private network. The proxy must share the Docker network 
 route the hostname publicly. First log in using the stdio instructions above, then start HTTP:
 
 ```sh
+curl -fsSLo compose.private.yaml https://raw.githubusercontent.com/willtho89/speediance-mcp/v0.2.0/compose.private.yaml
+printf '%s\n' check_connection browse_programs get_planned_session > speediance-tools.txt
 SPEEDIANCE_PRIVATE_URL=https://speediance.coach.example \
+  SPEEDIANCE_TOOL_ALLOWLIST=./speediance-tools.txt \
   docker compose -f compose.yaml -f compose.private.yaml up -d --no-build
 ```
 
 Configure the private proxy to forward the origin's routes to `http://speediance:8765`, preserving
-the original Host header and streaming responses without buffering. Rate-limit OAuth requests at
+the original Host header, overwriting any client-supplied `X-Real-IP`, and streaming without buffering. Rate-limit OAuth requests at
 the proxy. Set `SPEEDIANCE_COACH_REDIRECT_HOST` to the coach's exact redirect hostname if it is not
 already allowed. Use `https://speediance.coach.example/mcp` in the coach's Streamable HTTP MCP
 configuration. The coach must support this server's OAuth flow; it does not need the Docker socket,
 the data volume or a copy of the Speediance password. HTTP retains the existing OAuth requirement
-for tool calls. Keep the coach's own confirmation policy for writes; this deployment does not add
-per-tool approval or an anonymous/read-only HTTP endpoint. Test with your coach privately before
+for tool calls. The allowlist is enforced by registration on that instance; tools not listed cannot
+be called even with a valid token. Start separate instances with isolated private data and different
+allowlists if clients need different permissions. Keep client confirmation for any allowed writes;
+there is no anonymous HTTP endpoint. Test with your coach privately before
 switching it over. Hosted claude.ai cannot connect to a private-only URL.
 
 ## Tools
@@ -407,10 +438,15 @@ Additional tools include `get_heart_rate`, `get_training_stats`, `compare_sessio
 `list_accessories`, `unschedule_workout`, `browse_programs`, `list_facts`, `import_facts`,
 `get_muscle_balance`, `log_off_machine_workout`, `get_off_machine_log`, `delete_off_machine_day`,
 `get_planned_session` and the three opt-in health tools.
-`set_preferences`,
-`suggest_load` and `create_workout` take simpler inputs: typed preference fields instead of one JSON blob, and
-no Dynamic Weight modes or RM presets yet. `remember_fact` and `forget_fact` differ from GM Manager's (see
-below).
+`set_preferences`, `suggest_load` and `create_workout` have their own schema. `remember_fact` and
+`forget_fact` differ from GM Manager's (see below).
+
+**Template loads and modes:** A set can specify `mode` (`standard`, `chain` or `eccentric`).
+Rep-based movements can use `rm` on every set with an optional movement-level `rm_preset`, instead
+of directly prescribed loads. Time and level sets do not take RM. Direct kg loads use 0.5 kg steps
+below 10 kg and whole kg through 100 kg. An update preserves untouched prescriptions, including
+variant and completion method. If verification fails, inspect the stored result before trying again;
+the server does not automatically retry a write with different loads.
 
 **Official course catalog:** `browse_programs(program_id=…)` returns `schedule` (weeks, days and courses).
 Each course has a stable `courseCode` and, when valid, a numeric `courseId` for the current version. Pass that

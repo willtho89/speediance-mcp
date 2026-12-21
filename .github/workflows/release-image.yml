@@ -32,7 +32,14 @@ jobs:
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
           REVIEWED_COMMIT: ${{ inputs.reviewed_commit }}
-        run: bash scripts/check-release.sh
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash scripts/check-release.sh
+          version=${RELEASE_TAG#v}
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,assets \
+            | jq -e --arg wheel "speediance_mcp-${version}-py3-none-any.whl" \
+                    --arg source "speediance_mcp-${version}.tar.gz" \
+              '(.isDraft or .isPrerelease | not) and (([.assets[].name] | sort) == ([$wheel, $source] | sort))'
 
   ci:
     needs: validate
@@ -71,4 +78,15 @@ jobs:
       - name: Publish only the validated version tag
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
-        run: docker push "ghcr.io/${GITHUB_REPOSITORY,,}:${RELEASE_TAG}"
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:${RELEASE_TAG}"
+          if docker manifest inspect "$image" > "$RUNNER_TEMP/existing-image.json" 2> "$RUNNER_TEMP/registry-error"; then
+            echo 'The release image already exists. Refusing to overwrite it.' >&2
+            exit 1
+          fi
+          if ! grep -qiE 'no such manifest|manifest unknown' "$RUNNER_TEMP/registry-error"; then
+            cat "$RUNNER_TEMP/registry-error" >&2
+            exit 1
+          fi
+          docker push "$image"
+          docker buildx imagetools inspect "$image"

@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 
 from mcp.server.mcpserver.exceptions import ToolError
 
 from speediance_mcp.tools import coaching
 from tests import fixtures as fx
-from tests.helpers import make_app
+from tests.helpers import CREDS, make_app
 
 
 def empty_account_routes():
@@ -18,6 +19,14 @@ def empty_account_routes():
 
 
 class TestSnapshot(unittest.TestCase):
+    def test_only_kg_profile_lifetime_volume_is_converted(self):
+        for unit, raw, expected in (("lb", 220.0, 220.0), ("kg", 220.0, 100.0), ("kg", None, None)):
+            with self.subTest(unit=unit, raw=raw):
+                routes = fx.standard_routes()
+                routes[("GET", "/api/app/userinfo/info")] = {**fx.PROFILE, "totalCapacity": raw}
+                app, _ = make_app(self, routes, creds=replace(CREDS, unit=unit))
+                self.assertEqual(coaching.get_athlete_snapshot(app)["profile"]["lifetime"]["volume"], expected)
+
     def test_snapshot(self):
         app, _ = make_app(self)
         app.memory.remember_fact("No overhead pressing", kind="constraint", severity="hard", category="injury")

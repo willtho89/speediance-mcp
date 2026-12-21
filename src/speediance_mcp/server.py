@@ -114,10 +114,15 @@ def bind(fn, app):
     return wrapper
 
 
-def build_server(app, **mcp_kwargs) -> MCPServer:
+def build_server(app, *, allowed_tools=None, **mcp_kwargs) -> MCPServer:
     # Keep per-request URLs (and their query strings) out of the MCP client's logs.
     logging.getLogger("httpx2").setLevel(logging.WARNING)
-    server = MCPServer(name="speediance", instructions=INSTRUCTIONS, version=__version__, **mcp_kwargs)
+    selected = None if allowed_tools is None else frozenset(allowed_tools)
+    if selected is not None and (not selected or selected - {fn.__name__ for fn in TOOLS}):
+        raise ValueError("Tool allowlist must contain at least one tool and only supported tool names.")
+    instructions = INSTRUCTIONS if selected is None else "Only use the Speediance tools exposed by this instance."
+    server = MCPServer(name="speediance", instructions=instructions, version=__version__, **mcp_kwargs)
     for fn in TOOLS:
-        server.tool()(bind(fn, app))
+        if selected is None or fn.__name__ in selected:
+            server.tool()(bind(fn, app))
     return server

@@ -32,6 +32,8 @@ def sse_json(resp):
 
 
 class RemoteBase(unittest.TestCase):
+    tool_allowlist = None
+
     def setUp(self):
         self.home = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.home, True)
@@ -47,7 +49,8 @@ class RemoteBase(unittest.TestCase):
         fake = FakeSpeediance(fx.standard_routes())
         self.app = App(self.home, mode="remote", transport=fake.transport(), min_interval=0, today=lambda: fx.TODAY)
         self.addCleanup(self.app.close)
-        asgi = build_remote_app(self.app, PUBLIC + "/", verify=verify)
+        options = {} if self.tool_allowlist is None else {"allowed_tools": self.tool_allowlist}
+        asgi = build_remote_app(self.app, PUBLIC + "/", verify=verify, **options)
         self.http = TestClient(asgi, base_url=PUBLIC)
         self.http.__enter__()
         self.addCleanup(self.http.__exit__, None, None, None)
@@ -136,6 +139,23 @@ class TestRemote(RemoteBase):
         self.assertEqual(resp.status_code, 421)
 
 
+class TestRemoteToolBoundary(RemoteBase):
+    tool_allowlist = ["check_connection"]
+
+    def test_authenticated_client_cannot_discover_or_call_denied_tools(self):
+        token = self.connect()["access_token"]
+        init = self.mcp(token, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                             "clientInfo": {"name": "fixture", "version": "1"}})
+        self.assertEqual(init.status_code, 200)
+        session = init.headers["mcp-session-id"]
+        self.mcp(token, "notifications/initialized", session=session, id_=None)
+        listing = sse_json(self.mcp(token, "tools/list", session=session))
+        self.assertEqual([tool["name"] for tool in listing["result"]["tools"]], ["check_connection"])
+        denied = sse_json(self.mcp(token, "tools/call", {"name": "schedule_workout", "arguments": {}},
+                                   session=session))
+        self.assertTrue("error" in denied or denied["result"]["isError"])
+
+
 class TestPublicUrlHostNormalisation(unittest.TestCase):
     def test_uppercase_host_with_default_port_still_accepts_the_real_host(self):
         from speediance_mcp.oauth_store import OAuthStore
@@ -198,8 +218,27 @@ class TestBuildRemoteApp(unittest.TestCase):
         save_credentials(CREDS, self.home)
         app = App(self.home, mode="remote")
         self.addCleanup(app.close)
-        build_remote_app(app, "https://mcp.example.com", verify=lambda e, p: None)
-        build_remote_app(app, "https://mcp.example.com/", verify=lambda e, p: None)
+        for url in (PUBLIC, PUBLIC + "/"):
+            with TestClient(build_remote_app(app, url, verify=lambda e, p: None), base_url=PUBLIC) as http:
+                self.assertEqual(http.get("/.well-known/oauth-authorization-server").status_code, 200)
+
+    def test_oauth_store_closes_after_asgi_shutdown(self):
+        import sqlite3
+        from unittest.mock import patch
+
+        from speediance_mcp.oauth_store import OAuthStore
+
+        save_credentials(CREDS, self.home)
+        app = App(self.home, mode="remote")
+        self.addCleanup(app.close)
+        store = OAuthStore(self.home / "oauth.db")
+        self.addCleanup(store.close)
+        with patch("speediance_mcp.remote.OAuthStore", return_value=store):
+            asgi = build_remote_app(app, PUBLIC, verify=lambda e, p: None)
+        with TestClient(asgi, base_url=PUBLIC):
+            self.assertIsNone(store.client_json("nonexistent"))
+        with self.assertRaises(sqlite3.ProgrammingError):
+            store.client_json("nonexistent")
 
 
 class TestAllowedOrigins(RemoteBase):

@@ -92,6 +92,23 @@ class TestPreference(unittest.TestCase):
                 tool(app)
         self.assertEqual(app.memory.preferences()["unusable_equipment"], ["Banco plano"])
 
+    def test_return_to_english_fails_closed_for_unresolved_localized_exclusions(self):
+        from speediance_mcp.config import save_credentials
+        from speediance_mcp.tools.context import App
+        from speediance_mcp.tools.memory_tools import set_preferences
+
+        app, fake = self.localized_app()
+        set_preferences(app, unusable_equipment=["Flachbank"])
+        self.assertEqual(fake.requests, [])
+        app.close()
+        save_credentials(CREDS, app.home)
+        restarted = App(app.home, transport=fake.transport(), min_interval=0)
+        self.addCleanup(restarted.close)
+        for tool in (exercise_tools.list_accessories, exercise_tools.list_exercises):
+            with self.subTest(tool=tool.__name__), self.assertRaisesRegex(ToolError, "Flachbank.*set_preferences"):
+                tool(restarted)
+        self.assertEqual(restarted.memory.preferences()["unusable_equipment"], ["Flachbank"])
+
     def test_localized_duplicate_barbell_name_resolves_to_exercise_id(self):
         app, _ = self.localized_app([(4, "Barbell", "Langhantel"),
                                     (882629568921600, "Barbell Bar", "Langhantelstange")], "1,4")

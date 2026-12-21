@@ -10,6 +10,15 @@ services:
       - "${SPEEDIANCE_PRIVATE_URL:?set an HTTPS origin reachable only on your private network}"
       - --allow-redirect-host
       - "${SPEEDIANCE_COACH_REDIRECT_HOST:-localhost}"
+      - --tool-allowlist
+      - /run/speediance-tools
+    volumes:
+      - type: bind
+        source: "${SPEEDIANCE_TOOL_ALLOWLIST:?set an existing tool allowlist file}"
+        target: /run/speediance-tools
+        read_only: true
+        bind:
+          create_host_path: false
     stdin_open: false
     restart: unless-stopped
     networks:

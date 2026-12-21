@@ -1,7 +1,7 @@
 # Maintainer release checks
 
-Normal pushes and pull requests run the Python matrix and build and smoke an AMD64 container without
-publishing anything. The container smoke uses an isolated volume and no network: it exercises MCP
+Normal pushes and pull requests run the Python matrix, check the wheel and sdist, and build and
+smoke AMD64 and ARM64 containers on native runners without publishing anything. The container smoke uses an isolated volume and no network: it exercises MCP
 stdio, seeds synthetic credentials, checks persistence and confirms the HTTP OAuth gate locally.
 
 Do not enable image publishing until the destination repository, workflow permissions and release
@@ -11,8 +11,10 @@ with required reviewers and restrict deployment to the default branch. The repos
 policy allows it, prevent the workflow initiator from approving their own deployment.
 
 After an independent review of the exact candidate SHA and a clean CI run, an authorized maintainer
-can create the matching `vX.Y.Z` Git tag and manually dispatch **Publish GHCR image** on the default
-branch with the tag and reviewed full SHA. There is no tag-triggered publish. The gate checks the
+can tag the verified merge, build and test both distributions, then publish the matching stable
+GitHub Release with exactly the wheel and sdist. Re-download and check both asset hashes and
+installability. Manually dispatch **Publish GHCR image** on the default branch with that already
+published tag and its full SHA. There is no tag-triggered publish. The gate checks the
 checkout and version, reruns CI at that commit, and builds and smokes the exact local image before
 pushing it. Only the publisher job can write packages. It pushes a version tag, not `latest`.
 Treat published version tags as immutable; if that tag already exists in GHCR, stop rather than

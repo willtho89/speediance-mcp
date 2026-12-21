@@ -6,10 +6,38 @@ import json
 import queue
 import subprocess
 import threading
+from pathlib import Path
+
+
+def assert_compatible(reference, candidate):
+    new = {tool["name"]: tool["inputSchema"] for tool in candidate}
+    for tool in reference:
+        name, old = tool["name"], tool["inputSchema"]
+        if name not in new:
+            raise AssertionError(f"Legacy tool missing: {name}")
+        now = new[name]
+        if set(now.get("required", ())) - set(old.get("required", ())):
+            raise AssertionError(f"{name} gained a required parameter")
+        for key, schema in old.get("properties", {}).items():
+            current = now.get("properties", {}).get(key)
+            if current is None:
+                raise AssertionError(f"Legacy parameter missing: {name}.{key}")
+            ignore = {"title", "description"}
+            if key in old.get("required", ()):
+                ignore.add("default")  # an old mandatory selector may become optional
+            old_shape = {k: v for k, v in schema.items() if k not in ignore}
+            new_shape = {k: v for k, v in current.items() if k not in ignore}
+            if (key in old.get("required", ()) and key not in now.get("required", ())
+                    and new_shape == {"anyOf": [old_shape, {"type": "null"}]}):
+                continue  # explicit optional selector, while accepting every previous value
+            if old_shape != new_shape:
+                raise AssertionError(f"Legacy schema changed: {name}.{key}: {old_shape!r} -> {new_shape!r}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--record-reference", type=Path, help="Record the old server's public tool schemas.")
+    parser.add_argument("--compare-reference", type=Path, help="Check the candidate against recorded schemas.")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
@@ -51,8 +79,14 @@ def main():
         send("notifications/initialized")
         tools = send("tools/list", request_id=2)["tools"]
         names = {tool["name"] for tool in tools}
-        if not {"check_connection", "get_calendar", "get_planned_session", "get_recovery"}.issubset(names):
+        if args.record_reference:
+            args.record_reference.write_text(json.dumps(tools, ensure_ascii=False, indent=2), encoding="utf-8")
+        elif not {"check_connection", "get_calendar", "get_planned_session", "get_recovery"}.issubset(names):
             raise RuntimeError(f"Missing required tools: {sorted(names)}")
+        if args.compare_reference:
+            prior = json.loads(args.compare_reference.read_text(encoding="utf-8"))
+            assert_compatible(prior, tools)
+            print(f"Legacy schemas compatible ({len(prior)} tools)")
         connection = send("tools/call", {"name": "check_connection", "arguments": {}}, 3)
         if json.loads(connection["content"][0]["text"])["connected"] is not False:
             raise RuntimeError("The smoke must run against a fresh data directory")

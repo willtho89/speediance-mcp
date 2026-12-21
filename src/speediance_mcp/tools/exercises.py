@@ -14,7 +14,8 @@ def _equipment_preferences(app, language: str, preferences: dict) -> tuple[set[i
     """Resolve localized and legacy English equipment names to the catalog's stable IDs."""
     try:
         local = accessory_names(app.api.accessories(language=language))
-        english = accessory_names(app.api.accessories(language=DEFAULT_LANGUAGE))
+        english = (local if language == DEFAULT_LANGUAGE
+                   else accessory_names(app.api.accessories(language=DEFAULT_LANGUAGE)))
     except AuthExpired:
         raise
     except SpeedianceError as exc:
@@ -54,7 +55,8 @@ def list_exercises(app, query: str = "", muscle: str = "", category: str = "", e
     owned = preferences["owned_equipment"]
     unusable = preferences["unusable_equipment"]
     language = app.api.client.language
-    if language != DEFAULT_LANGUAGE and (unusable or owned_only and owned):
+    match_ids = bool(unusable or (language != DEFAULT_LANGUAGE and owned_only and owned))
+    if match_ids:
         owned_ids, unusable_ids = _equipment_preferences(app, language, preferences)
     else:
         owned_ids, unusable_ids = set(), set()
@@ -62,9 +64,11 @@ def list_exercises(app, query: str = "", muscle: str = "", category: str = "", e
         raise ToolError("No owned equipment is saved yet. Call list_accessories, then "
                         "set_preferences(owned_equipment=[names]).")
     items = library_items(app, language=language)
+    if match_ids:
+        items = [i for i in items if not unusable_ids.intersection(i["equipmentIds"])]
     if language != DEFAULT_LANGUAGE:
-        items = [i for i in items if not unusable_ids.intersection(i["equipmentIds"])
-                 and (not owned_only or owned_ids.issuperset(i["equipmentIds"]))]
+        if owned_only:
+            items = [i for i in items if owned_ids.issuperset(i["equipmentIds"])]
         owned_only = False  # already matched on IDs instead of translated names
     rows = filter_exercises(items, query=query, muscle=muscle, category=category, equipment=equipment,
                             kind=kind, owned=owned, owned_only=owned_only, marks=marks, include_avoided=include_avoided,
@@ -115,8 +119,8 @@ def list_accessories(app) -> dict:
     owned = {equipment_key(o) for o in preferences["owned_equipment"]}
     unusable = {equipment_key(u) for u in preferences["unusable_equipment"]}
     language = app.api.client.language
-    localized = language != DEFAULT_LANGUAGE and bool(owned or unusable)
-    if localized:
+    match_ids = bool(unusable or (language != DEFAULT_LANGUAGE and owned))
+    if match_ids:
         owned_ids, unusable_ids = _equipment_preferences(app, language, preferences)
     by_name: dict[str, dict] = {}
     for item in app.api.accessories(language=language):
@@ -128,10 +132,10 @@ def list_accessories(app) -> dict:
         entry["ids"].append(item.get("id"))
     rows = []
     for name, entry in sorted(by_name.items()):
-        ids = accessory_names([{"id": gear_id, "name": name} for gear_id in entry["ids"]]) if localized else {}
+        ids = accessory_names([{"id": gear_id, "name": name} for gear_id in entry["ids"]]) if match_ids else {}
         key = equipment_key(name)
-        rows.append({**entry, "owned": key in owned or (localized and bool(owned_ids.intersection(ids))),
-                     "usable": key not in unusable and not (localized and unusable_ids.intersection(ids))})
+        rows.append({**entry, "owned": key in owned or (match_ids and bool(owned_ids.intersection(ids))),
+                     "usable": key not in unusable and not (match_ids and unusable_ids.intersection(ids))})
     return {"accessories": rows,
             "hint": "Save owned items with set_preferences(owned_equipment=[names]); "
                     "list_exercises(owned_only=true) then hides moves needing anything else. "
