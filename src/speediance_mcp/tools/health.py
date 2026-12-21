@@ -19,6 +19,9 @@ def _feed(feeds: dict, name: str, fetch, empty):
     except SpeedianceError:
         feeds[name] = "error"
         return empty
+    if data is not None and not isinstance(data, type(empty)):
+        feeds[name] = "error"
+        return empty
     feeds[name] = "ok" if data else "empty"
     return data or empty
 

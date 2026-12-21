@@ -6,6 +6,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
 from ..speediance.api import CatalogPageError
+from ..speediance.client import SpeedianceError
 from ._common import parse_date
 from .workouts import _row_by_code
 
@@ -18,9 +19,19 @@ def _reserve(app, date: str, code: str, status: int) -> dict:
 
 
 def _booked_courses(app, date: str) -> list[dict]:
-    return [entry for day in _dict_rows(app.api.calendar(date[:7])) if day.get("date") == date
-            for entry in _dict_rows(day.get("trainingPlanList"))
-            if entry.get("isReservation") and entry.get("courseReservationId")]
+    bookings = []
+    for day in app.api.calendar(date[:7], require_list=True):
+        if not isinstance(day, dict):
+            raise SpeedianceError("Speediance returned an invalid calendar day.")
+        if day.get("date") != date:
+            continue
+        entries = day.get("trainingPlanList")
+        if entries is None:
+            continue
+        if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
+            raise SpeedianceError("Speediance returned invalid calendar entries.")
+        bookings.extend(entry for entry in entries if entry.get("isReservation") and entry.get("courseReservationId"))
+    return bookings
 
 
 def _reserve_course(app, date: str, code: str, add: bool) -> dict:
@@ -40,7 +51,11 @@ def _reserve_course(app, date: str, code: str, add: bool) -> dict:
         name = row.get("title")
     if not app.api.reserve_course(date, code, int(add)):
         raise ToolError(f"Speediance did not accept the course {'booking' if add else 'removal'} for {date}.")
-    present = any(r.get("code") == code for r in _booked_courses(app, date))
+    try:
+        present = any(r.get("code") == code for r in _booked_courses(app, date))
+    except SpeedianceError as exc:
+        raise ToolError("Speediance accepted the request, but the calendar could not confirm the change. "
+                        "Check the Speediance app before retrying.") from exc
     return {"date": date, "courseCode": code, "name": name, "verified": present == add}
 
 

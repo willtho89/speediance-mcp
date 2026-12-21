@@ -78,10 +78,11 @@ class ServerError(SpeedianceError):
 class Rejected(SpeedianceError):
     """The API answered with a non-zero body code."""
 
-    def __init__(self, code: Any, message: str):
+    def __init__(self, code: Any, message: str, *, status_code: int | None = None):
         super().__init__(f"Speediance rejected the request (code {code}): {message}")
         self.code = code
         self.api_message = message
+        self.status_code = status_code
 
 
 def resolve_language(preferred: str | None = None) -> str:
@@ -196,7 +197,7 @@ class SpeedianceClient:
         if code not in (None, 0):
             if "do not have access" in message.lower():
                 raise WrongNamespace(message)
-            raise Rejected(code, message)
+            raise Rejected(code, message, status_code=resp.status_code)
         return body.get("data") if is_dict else body
 
     def get(self, path: str, params=None, *, language: str | None = None) -> Any:

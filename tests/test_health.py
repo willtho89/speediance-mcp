@@ -78,6 +78,18 @@ class TestHealth(unittest.TestCase):
         self.assertIsNone(got["sleep"])
         self.assertIn("unknown", got["dataWarning"])
 
+    def test_recovery_reports_malformed_feeds_without_inventing_normal_metrics(self):
+        app, _ = make_app(self, routes_for({**RECOVERY_FEEDS, CONDITION: ["not a readiness object"],
+            SLEEP: {"sleep": "invalid"}, HEALTH + "monitor/detail": {
+                "stress": {"value": "invalid", "extData": {"hasBasicData": True, "lowerBound": 40, "upperBound": 80}}
+            }}))
+        got = call(app, "get_recovery")
+        self.assertEqual(got["feeds"]["trainingStatus"], "error")
+        self.assertIsNone(got["trainingStatus"])
+        self.assertIsNone(got["sleep"])
+        self.assertEqual(got["outOfBaseline"], [])
+        self.assertNotIn("fullDay", got["wellnessMonitor"][0])
+
     def test_readiness_trend_fetches_only_the_requested_days(self):
         app, fake = make_app(self, routes_for(RECOVERY_FEEDS))
         got = call(app, "get_readiness_trend", days=2)

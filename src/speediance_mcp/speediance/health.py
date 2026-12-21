@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 
 from .muscles import BODY_PARTS
 
@@ -55,13 +56,31 @@ def _when(timestamp) -> str | None:
         return None
 
 
+def _number(value):
+    if type(value) not in (int, float):
+        return None
+    try:
+        return value if math.isfinite(value) else None
+    except OverflowError:
+        return None
+
+
 def _num(value, digits: int = 1):
-    return round(float(value), digits) if isinstance(value, (int, float)) else None
+    value = _number(value)
+    return None if value is None else round(float(value), digits)
+
+
+def _obj(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _rows(value) -> list[dict]:
+    return [row for row in value if isinstance(row, dict)] if isinstance(value, list) else []
 
 
 def load_band(ratio) -> str | None:
     """The conventional acute:chronic workload bands."""
-    if not isinstance(ratio, (int, float)):
+    if _number(ratio) is None:
         return None
     if ratio < 0.8:
         return "detraining"
@@ -73,10 +92,10 @@ def load_band(ratio) -> str | None:
 
 
 def training_status(payload: dict) -> dict | None:
-    resp = (payload or {}).get("physicalConditionResp") or {}
+    resp = _obj(_obj(payload).get("physicalConditionResp"))
     if not resp:
         return None
-    params = payload.get("physicalConditionParam") or {}
+    params = _obj(payload.get("physicalConditionParam"))
     ratio = resp.get("trainingStatus")
     return {
         "date": resp.get("dateStr"),
@@ -95,12 +114,13 @@ def training_status(payload: dict) -> dict | None:
 def sleep_night(payload: dict, standard: dict | None = None) -> dict | None:
     """One night. Stage shares are of time in bed (asleep + awake), which is what the
     app's healthy ranges in `sleepStandard` are expressed against."""
-    payload = payload or {}
-    asleep = payload.get("sleep")
-    if not asleep:
+    payload = _obj(payload)
+    asleep = _number(payload.get("sleep"))
+    if asleep is None or asleep <= 0:
         return None
-    seconds = {SLEEP_STAGES[d["sleepType"]]: d.get("sleep") or 0
-               for d in payload.get("dtos") or [] if d.get("sleepType") in SLEEP_STAGES}
+    seconds = {SLEEP_STAGES[stage]: elapsed for d in _rows(payload.get("dtos"))
+               if type(stage := d.get("sleepType")) is int and stage in SLEEP_STAGES
+               and (elapsed := _number(d.get("sleep"))) is not None and elapsed >= 0}
     in_bed = asleep + seconds.get("awake", 0)
     stages = {}
     for stage in ("deep", "core", "rem", "awake"):
@@ -109,7 +129,7 @@ def sleep_night(payload: dict, standard: dict | None = None) -> dict | None:
         share = seconds[stage] / in_bed if in_bed else 0.0
         entry = {"minutes": round(seconds[stage] / 60), "share": round(share, 3)}
         bounds = (standard or {}).get(STANDARD_KEYS[stage])
-        if isinstance(bounds, list) and len(bounds) == 2:
+        if isinstance(bounds, list) and len(bounds) == 2 and all(_number(v) is not None for v in bounds):
             entry["normalRange"] = bounds
             entry["inRange"] = bounds[0] <= share <= bounds[1]
         stages[stage] = entry
@@ -125,7 +145,8 @@ def sleep_night(payload: dict, standard: dict | None = None) -> dict | None:
 
 def _scale(key: str, value):
     """Blood oxygen arrives as a fraction; show it as the percentage the app displays."""
-    if key == "bloodOxygen" and isinstance(value, (int, float)) and value <= 1:
+    value = _number(value)
+    if key == "bloodOxygen" and value is not None and value <= 1:
         return round(value * 100, 1)
     return _num(value, 2)
 
@@ -140,24 +161,24 @@ def _trend_value(key: str, point: dict):
 def wellness(full_day: dict, overnight: dict) -> list[dict]:
     out = []
     for key, label, unit in WELLNESS:
-        full = (full_day or {}).get(key) or {}
-        night = (overnight or {}).get(key) or {}
+        full = _obj(_obj(full_day).get(key))
+        night = _obj(_obj(overnight).get(key))
         entry = {"key": key, "label": label, "unit": unit}
-        if full.get("value") is not None:
+        value = _scale(key, full.get("value"))
+        if value is not None:
             ext = _ext(full.get("extData"))
             low, high = _scale(key, ext.get("lowerBound")), _scale(key, ext.get("upperBound"))
-            value = _scale(key, full["value"])
             reading = {"value": value, "low": low, "high": high,
-                       "baselineReady": bool(ext.get("hasBasicData")), "at": _when(full.get("createTimestamp"))}
-            if reading["baselineReady"] and low is not None and high is not None:
+                       "baselineReady": ext.get("hasBasicData") in (True, 1), "at": _when(full.get("createTimestamp"))}
+            if reading["baselineReady"] and low is not None and high is not None and low <= high:
                 reading["status"] = "below" if value < low else "above" if value > high else "normal"
             entry["fullDay"] = reading
-        trend = [{"date": str(p.get("date", ""))[:10], "value": _trend_value(key, p)}
-                 for p in night.get("trendList") or []]
+        trend = [{"date": str(p.get("date", ""))[:10], "value": value}
+                 for p in _rows(night.get("trendList")) if (value := _trend_value(key, p)) is not None]
         if trend:
             ext = _ext(night.get("extData"))
             entry["overnight"] = {"latest": trend[0]["value"], "date": trend[0]["date"],
-                                  "baselineReady": bool(ext.get("hasBasicData")),
+                                  "baselineReady": ext.get("hasBasicData") in (True, 1),
                                   "missingDays": ext.get("missingDays"), "trend": trend}
         if len(entry) > 3:
             out.append(entry)
@@ -176,15 +197,16 @@ def flags(indicators: list[dict]) -> list[str]:
 
 
 def muscle_recovery(detail: list, parts: list) -> list[dict]:
-    load_status = {p.get("trainingPartId2"): p.get("muscleLoadStatus") for p in parts or [] if isinstance(p, dict)}
+    load_status = {p["trainingPartId2"]: p.get("muscleLoadStatus") for p in _rows(parts)
+                   if type(p.get("trainingPartId2")) is int}
     out = []
-    for part in detail or []:
-        if not isinstance(part, dict):
-            continue
+    for part in _rows(detail):
         part_id = part.get("trainingPartId2")
+        if type(part_id) is not int:
+            continue
         muscles = []
-        for m in part.get("muscleDetailList") or []:
-            muscles.append({"muscle": m.get("muscleGroupName"), "fatigue": m.get("fatigue"),
+        for m in _rows(part.get("muscleDetailList")):
+            muscles.append({"muscle": m.get("muscleGroupName"), "fatigue": _number(m.get("fatigue")),
                             "intensity": m.get("intensityLevel"), "trained": bool(m.get("isTrained"))})
         out.append({"bodyPart": BODY_PARTS.get(part_id, str(part_id)), "loadStatus": load_status.get(part_id),
                     "muscles": muscles})
@@ -208,31 +230,34 @@ def body_metrics(payload: dict) -> dict:
     latest value, so only latest values are reported."""
     out = {}
     for key, name, unit in BODY_KEYS:
-        item = (payload or {}).get(key) or {}
-        if item.get("value") is None:
+        item = _obj(_obj(payload).get(key))
+        value = _num(item.get("value"))
+        if value is None:
             continue
-        out[name] = {"value": _num(item["value"]), "at": _when(item.get("createTimestamp"))}
+        out[name] = {"value": value, "at": _when(item.get("createTimestamp"))}
         if unit:
             out[name]["unit"] = unit
     return out
 
 
 def scores(payload: dict) -> dict:
-    payload = payload or {}
+    payload = _obj(payload)
     out = {}
     for key, name in (("crfScore", "cardioFitness"), ("pfScore", "strengthScore")):
-        if (payload.get(key) or {}).get("value") is not None:
-            out[name] = _num(payload[key]["value"])
-    body = payload.get("bodyAge") or {}
-    if body.get("value") is not None:
-        actual = _ext(body.get("extData")).get("age")
-        out["bodyAge"] = {"value": _num(body["value"]), "actualAge": _num(actual),
-                          "youngerBy": _num(actual - body["value"]) if isinstance(actual, (int, float)) else None}
+        value = _num(_obj(payload.get(key)).get("value"))
+        if value is not None:
+            out[name] = value
+    body = _obj(payload.get("bodyAge"))
+    value = _number(body.get("value"))
+    if value is not None:
+        actual = _number(_ext(body.get("extData")).get("age"))
+        out["bodyAge"] = {"value": _num(value), "actualAge": _num(actual),
+                          "youngerBy": _num(actual - value) if actual is not None else None}
     return out
 
 
 def training_load_today(home: dict) -> dict | None:
-    load = (home or {}).get("trainingLoadResp") or {}
+    load = _obj(_obj(home).get("trainingLoadResp"))
     if not load:
         return None
     return {"unit": load.get("trainingLoadUnit"), "recommendMin": load.get("recommendMin"),

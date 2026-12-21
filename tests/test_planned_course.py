@@ -55,6 +55,7 @@ class TestOfficialCourse(unittest.TestCase):
         for response, error in (({**PLAN, "id": "2577"}, ToolError), ({**PLAN, "id": 999}, ToolError),
                                 (PLAN, ToolError), (None, ToolError), (api_error(404, "Missing", 404), ToolError),
                                 (api_error(403, "Forbidden", 403), Rejected),
+                                (api_error(100026, "Forbidden", 403), Rejected),
                                 (api_error(91, "Login expired"), AuthExpired)):
             with self.subTest(response=response):
                 app, fake = make_app(self, {("GET", AI): response}, creds=replace(CREDS, password="synthetic-test"))

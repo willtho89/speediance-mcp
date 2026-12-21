@@ -9,7 +9,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from .client import DEFAULT_LANGUAGE, NotFound, Rejected, SpeedianceClient, SpeedianceError, WrongNamespace, resolve_language
+from .client import (DEFAULT_LANGUAGE, NotFound, Rejected, SpeedianceClient, SpeedianceError,
+                     WrongNamespace, resolve_language)
 from .routes import FREE_INTERVALS_ROUTE, SUMMARY_ROUTES, detail_path, routes_to_try
 
 HISTORY_START = "2020-01-01"
@@ -137,9 +138,12 @@ class SpeedianceAPI:
         return self.client.get("/api/mobile/v2/report/userTrainingDataStat",
                                params={"startDate": start, "endDate": end}) or {}
 
-    def calendar(self, month: str) -> list:
-        return self.client.get("/api/app/v5/trainingCalendar/monthNew",
-                               params={"date": month, "selectedDeviceType": self.device_type}) or []
+    def calendar(self, month: str, *, require_list: bool = False) -> list:
+        data = self.client.get("/api/app/v5/trainingCalendar/monthNew",
+                               params={"date": month, "selectedDeviceType": self.device_type})
+        if require_list and not isinstance(data, list):
+            raise SpeedianceError("Speediance returned an invalid calendar.")
+        return data or []
 
     def exercise_stats(self, group_id, max_weeks: int = 50) -> list[dict]:
         """Per-movement stat rows. NOTE: each row is a WEEK, not a day or a session —
@@ -331,7 +335,7 @@ class SpeedianceAPI:
         try:
             data = self._get_course_plan(course_id, ai=ai, retry_missing_resource=True)
         except Rejected as exc:
-            if str(exc.code) != str(PLAN_MISSING_CODE):
+            if exc.status_code != 200 or str(exc.code) != str(PLAN_MISSING_CODE):
                 raise
             ai = not ai
             data = self._get_course_plan(course_id, ai=ai)
