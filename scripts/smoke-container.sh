@@ -16,7 +16,7 @@ cleanup() {
 trap cleanup EXIT
 
 runtime=(--network none --read-only --cap-drop ALL --security-opt no-new-privileges:true
-         --tmpfs /tmp:mode=1777,noexec,nosuid,nodev --mount "type=volume,source=$volume,target=/data")
+         --tmpfs '/tmp:mode=1777,noexec,nosuid,nodev' --mount "type=volume,source=$volume,target=/data")
 python3 scripts/smoke-stdio.py -- docker run --rm -i "${runtime[@]}" "$image"
 # Seed only synthetic state under the same runtime user. No container has network access.
 docker run --rm "${runtime[@]}" --entrypoint python "$image" -c \
