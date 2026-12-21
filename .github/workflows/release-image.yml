@@ -1,0 +1,74 @@
+name: Publish GHCR image
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing version tag (vX.Y.Z), pointing at the reviewed default-branch commit
+        required: true
+        type: string
+      reviewed_commit:
+        description: Full SHA of the independently reviewed commit
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ghcr-publish
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: vars.GHCR_RELEASE_ENABLED == 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require the reviewed SHA and matching version tag
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          REVIEWED_COMMIT: ${{ inputs.reviewed_commit }}
+        run: bash scripts/check-release.sh
+
+  ci:
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: [validate, ci]
+    environment: ghcr-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build and smoke the exact image to publish
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          REVIEWED_COMMIT: ${{ inputs.reviewed_commit }}
+        run: |
+          bash scripts/check-release.sh
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:${RELEASE_TAG}"
+          docker build --platform linux/amd64 --tag "$image" \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" .
+          bash scripts/smoke-container.sh "$image"
+      - name: Authenticate to GHCR
+        uses: docker/login-action@b45d80f862d83dbcd57f89517bcf500b2ab88fb2 # v4.0.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish only the validated version tag
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: docker push "ghcr.io/${GITHUB_REPOSITORY,,}:${RELEASE_TAG}"
