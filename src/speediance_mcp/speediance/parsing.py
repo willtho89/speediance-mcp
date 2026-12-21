@@ -130,6 +130,9 @@ def _exercise(name, group_id, kind: str, entries: list[dict]) -> dict:
     }
 
 
+PB_FLAGS = (("maxWeightPr", "weight"), ("totalCapacityPr", "volume"), ("oneRepMaxPr", "1RM"))
+
+
 def parse_list_exercises(payload) -> list[dict]:
     """Custom-template, course and AI routes: a list of exercises with `finishedReps`."""
     out = []
@@ -139,7 +142,12 @@ def parse_list_exercises(payload) -> list[dict]:
         kind = kind_of(raw)
         entries = [_list_set(kind, s, i) for i, s in enumerate(raw.get("finishedReps") or [], 1)
                    if isinstance(s, dict)]
-        out.append(_exercise(raw.get("actionLibraryName"), raw.get("actionLibraryGroupId"), kind, entries))
+        exercise = _exercise(raw.get("actionLibraryName"), raw.get("actionLibraryGroupId"), kind, entries)
+        # These are service flags (observed on custom sessions), not records computed from sets.
+        flags = [(raw.get(key), label) for key, label in PB_FLAGS]
+        if any(value in (0, 1, "0", "1") for value, _ in flags):
+            exercise["personalBests"] = [label for value, label in flags if value in (1, "1")]
+        out.append(exercise)
     return out
 
 

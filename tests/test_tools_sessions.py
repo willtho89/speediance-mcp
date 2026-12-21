@@ -6,7 +6,7 @@ import unittest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from speediance_mcp.speediance.api import SessionNotFound
-from speediance_mcp.tools import account, sessions
+from speediance_mcp.tools import account, coaching, sessions
 from tests import fixtures as fx
 from tests.helpers import CREDS, api_error, make_app
 
@@ -85,6 +85,42 @@ class TestCalendar(unittest.TestCase):
 
 
 class TestSessionDetail(unittest.TestCase):
+    def test_upstream_pb_flags_are_optional_and_add_no_requests(self):
+        plain, plain_fake = make_app(self)
+        plain_detail = sessions.get_session_detail(plain, 5001)
+        self.assertNotIn("personalBests", plain_detail)
+        self.assertTrue(all("personalBests" not in ex for ex in plain_detail["exercises"]))
+
+        routes = fx.standard_routes()
+        routes[("GET", fx.DETAIL + "cttTrainingInfoDetail/5001")] = [
+            {**fx.CTT_5001[0], "maxWeightPr": 1, "totalCapacityPr": 0, "oneRepMaxPr": "1"},
+            fx.CTT_5001[1],
+        ]
+        app, fake = make_app(self, routes)
+        detail = sessions.get_session_detail(app, 5001)
+        self.assertEqual(detail["exercises"][0]["personalBests"], ["weight", "1RM"])
+        self.assertNotIn("personalBests", detail["exercises"][1])
+        self.assertEqual(detail["personalBests"], [{"exercise": "Barbell Bent Over Row", "kinds": ["weight", "1RM"]}])
+        self.assertEqual([(r.method, r.url.path) for r in fake.requests],
+                         [(r.method, r.url.path) for r in plain_fake.requests])
+
+    def test_explicit_false_pb_flag_is_not_a_record(self):
+        routes = fx.standard_routes()
+        routes[("GET", fx.DETAIL + "cttTrainingInfoDetail/5001")] = [
+            {**fx.CTT_5001[0], "maxWeightPr": 0, "totalCapacityPr": 2, "oneRepMaxPr": None}]
+        app, _ = make_app(self, routes)
+        detail = sessions.get_session_detail(app, 5001)
+        self.assertEqual(detail["exercises"][0]["personalBests"], [])
+        self.assertEqual(detail["personalBests"], [])
+
+    def test_comparison_only_carries_pb_flags_for_the_side_that_has_them(self):
+        routes = fx.standard_routes()
+        routes[("GET", fx.DETAIL + "cttTrainingInfoDetail/5001")] = [{**fx.CTT_5001[0], "totalCapacityPr": 1}]
+        app, _ = make_app(self, routes)
+        movement, = coaching.compare_sessions(app, 5001, 5000)["movements"]
+        self.assertEqual(movement["current"]["personalBests"], ["volume"])
+        self.assertNotIn("personalBests", movement["previous"])
+
     def test_strength_session(self):
         app, _ = make_app(self)
         got = sessions.get_session_detail(app, 5001)

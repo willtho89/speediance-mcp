@@ -77,7 +77,9 @@ def get_session_detail(app, training_id: int, type: int = 0) -> dict:
     history. Rowing/ski sessions add `cardio` (pace per 500m, speed, watts, calories/min); guided
     cardio adds per-interval rows, and rowing with recorded telemetry adds `rowing` — per-block
     stroke rate, pace, watts and how much of each block stayed inside its target stroke-rate band.
-    Weights are already in displayUnit — never convert."""
+    Weights are already in displayUnit — never convert. Where provided, `personalBests` shows
+    Speediance's weight, volume and 1RM flags when the session was saved, not current records.
+    Missing flags do not prove a record wasn't set. Chain mode can inflate weight and volume flags."""
     try:
         record = app.api.find_session(training_id)
     except SessionNotFound:
@@ -118,6 +120,9 @@ def get_session_detail(app, training_id: int, type: int = 0) -> dict:
            "sessionType": record.get("type"), "displayUnit": app.api.unit,
            "exercises": parsed["exercises"], "warnings": parsed["warnings"],
            "heartRateAvailable": bool(find_uuid(route, payload)) and _heart_rate_present(parsed["exercises"])}
+    if any("personalBests" in ex for ex in out["exercises"]):
+        out["personalBests"] = [{"exercise": ex["name"], "kinds": ex["personalBests"]}
+                                for ex in out["exercises"] if ex.get("personalBests")]
     if isinstance(payload, dict) and payload.get("showHeartGraph") and find_uuid(route, payload):
         out["heartRateAvailable"] = True
     if is_cardio(summary) or is_cardio(record):

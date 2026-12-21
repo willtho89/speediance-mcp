@@ -122,7 +122,8 @@ def _movements(app, record: dict) -> dict:
         out[exercise["groupId"] or exercise["name"]] = {
             "name": exercise["name"], "topWeight": exercise["topWeight"],
             "reps": sum(r or 0 for r in exercise["reps"]), "volume": exercise["volume"],
-            "sets": exercise["sets"], "skippedSets": exercise["skippedSets"]}
+            "sets": exercise["sets"], "skippedSets": exercise["skippedSets"],
+            **({"personalBests": exercise["personalBests"]} if "personalBests" in exercise else {})}
     return out
 
 
@@ -132,7 +133,8 @@ def _delta(current, previous):
 
 def compare_sessions(app, training_id: int, previous_training_id: int = 0) -> dict:
     """Compare a session with an earlier one, per movement: top weight, total reps and volume deltas.
-    previous_training_id=0 picks the most recent earlier session that shares a movement."""
+    previous_training_id=0 picks the most recent earlier session that shares a movement.
+    Each side includes `personalBests` only where Speediance sent its saved-session flags."""
     current = app.api.find_session(training_id)
     current_moves = _movements(app, current)
     previous, previous_moves = None, {}
