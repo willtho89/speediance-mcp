@@ -56,18 +56,18 @@ def _heart(value) -> float | None:
     return number if number and number > 0 else None
 
 
-def set_load(detail: dict, side: int | None) -> float | None:
+def set_load(detail: dict, side: int | None, *, is_barbell: bool = False) -> float | None:
     """The resistance of one set: side arrays first, `weights` only as a fallback.
 
-    A pinned side (1/2) is a unilateral set: that side's array max, alone. Otherwise, when both
-    cables are populated, both carry the load, so the set's resistance is max(left) + max(right) —
+    A pinned side (1/2) takes that side's max unless the movement is explicitly a barbell: the
+    side then selects a limb, not a cable. Sum both cable maxima for a barbell or unpinned set —
     never zip the two arrays by index, they're independent ragged telemetry series.
     """
     left = nums(detail.get("leftWeights"))
     right = nums(detail.get("rightWeights"))
-    if side == 1 and left:
+    if not is_barbell and side == 1 and left:
         return max(left)
-    if side == 2 and right:
+    if not is_barbell and side == 2 and right:
         return max(right)
     if left and right:
         return max(left) + max(right)
@@ -77,7 +77,7 @@ def set_load(detail: dict, side: int | None) -> float | None:
     return max(weights) if weights else None
 
 
-def _list_set(kind: str, raw: dict, index: int) -> dict:
+def _list_set(kind: str, raw: dict, index: int, *, is_barbell: bool = False) -> dict:
     detail = raw.get("trainingInfoDetail") or {}
     done = int(_num(raw.get("finishedCount")) or 0)
     target = int(_num(raw.get("targetCount")) or 0)
@@ -95,7 +95,7 @@ def _list_set(kind: str, raw: dict, index: int) -> dict:
         "skipped": (done == 0) if kind == "reps" else (seconds == 0),
     }
     if kind == "reps":
-        load = set_load(detail, side)
+        load = set_load(detail, side, is_barbell=is_barbell)
         entry["weight"] = round(load, 1) if load is not None else None
     if kind == "level":
         levels = nums(raw.get("level")) or nums(detail.get("level"))
@@ -137,7 +137,8 @@ def parse_list_exercises(payload) -> list[dict]:
         if not isinstance(raw, dict):
             continue
         kind = kind_of(raw)
-        entries = [_list_set(kind, s, i) for i, s in enumerate(raw.get("finishedReps") or [], 1)
+        is_barbell = raw.get("isBarbell") in (1, "1")
+        entries = [_list_set(kind, s, i, is_barbell=is_barbell) for i, s in enumerate(raw.get("finishedReps") or [], 1)
                    if isinstance(s, dict)]
         out.append(_exercise(raw.get("actionLibraryName"), raw.get("actionLibraryGroupId"), kind, entries))
     return out
