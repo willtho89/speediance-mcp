@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from mcp.server.mcpserver.exceptions import ToolError
 
-from ..speediance.api import SessionNotFound
+from ..speediance.api import PLAN_CALENDAR_TYPES, SessionNotFound
 from ..speediance import offmachine as offmachine_adapt
 from ..speediance.parsing import (
     derive_cardio_stats, downsample, find_uuid, heart_rate_values, intervals_from, is_cardio,
@@ -16,11 +16,28 @@ ROWING_GAP_NOTE = ("No per-interval detail for this session: it has no rowing te
 HR_POINTS = 600
 
 
+def _calendar_open_with(entry: dict) -> dict | None:
+    if entry.get("isFinish") == 1 and entry.get("trainingId"):
+        return {"tool": "get_session_detail", "training_id": entry["trainingId"]}
+    course_id = entry.get("courseId")
+    if type(course_id) is int and course_id > 0:
+        target = {"tool": "get_planned_session", "course_id": course_id}
+        kind = entry.get("type")
+        if type(kind) is int and kind in PLAN_CALENDAR_TYPES:
+            target["type"] = kind
+        return target
+    if not course_id and entry.get("templateId") and entry.get("code"):
+        return {"tool": "get_workout", "code": entry["code"]}
+    return None
+
+
 def get_calendar(app, month: str) -> dict:
     """What's scheduled and trained in a month (`month` = 'YYYY-MM'). Each day carries its
     trainingPlanList. The raw calendar feed hides completed custom-template sessions, so completed
     sessions from the history feed are merged in with source:"history"; pass their trainingId to
-    get_session_detail. Reservations (isReservation:true) are scheduled templates. Activity imported
+    get_session_detail. `openWith` gives the tool and arguments for recognized entries. Reservations
+    (isReservation:true) may be custom templates or official courses; a courseReservationId identifies a
+    course booking, whose `code` is its course_code, not a template code. Activity imported
     from the user's phone health app (walks, rides, other off-machine work that reached Speediance)
     is listed per day under otherActivities — count it in weekly load, but it isn't a gym session.
     Speediance only holds what the phone synced; other sources (e.g. a wellness app) may have more."""
@@ -36,12 +53,16 @@ def get_calendar(app, month: str) -> dict:
             continue
         day = by_date.setdefault(date, {"date": date, "trainingPlanList": []})
         plans = day.setdefault("trainingPlanList", [])
-        if any(p.get("trainingId") == record.get("trainingId") for p in plans):
+        if any(isinstance(p, dict) and p.get("trainingId") == record.get("trainingId") for p in plans):
             continue
         plans.append({"trainingId": record.get("trainingId"), "type": record.get("type"),
                       "title": record.get("title"), "isFinish": 1, "source": "history",
                       "trainingTime": record.get("trainingTime"), "totalCapacity": record.get("totalCapacity"),
                       "calorie": record.get("calorie")})
+    for day in by_date.values():
+        for entry in day.get("trainingPlanList") or []:
+            if isinstance(entry, dict) and (target := _calendar_open_with(entry)):
+                entry["openWith"] = target
     return {"month": month, "displayUnit": app.api.unit, "days": [by_date[k] for k in sorted(by_date) if k]}
 
 

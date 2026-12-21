@@ -18,6 +18,7 @@ from tests.helpers import CREDS, api_error, make_app
 PROGRAMS = "/api/mobile/exclusivePlan/page"
 PROGRAM = "/api/app/exclusivePlan/77"
 COURSE = "/api/app/v2/course/info/2577"
+AI = "/api/app/aiCourse/info/2577"
 GROUPS = "/api/app/actionLibraryGroup/list"
 PLAN = {"id": 2577, "courseTitle": "Machine workout", "isAICourse": False,
         "actionLibraryList": [
@@ -30,6 +31,37 @@ PLAN = {"id": 2577, "courseTitle": "Machine workout", "isAICourse": False,
 
 
 class TestOfficialCourse(unittest.TestCase):
+    def test_explicit_ai_type_reads_ai_and_preserves_incomplete_set_columns(self):
+        action = {"groupId": 52, "setsAndReps": "5,5", "weights": "33", "breakTime2": "0"}
+        app, fake = make_app(self, {("GET", AI): {**PLAN, "isAICourse": True, "actionLibraryList": [action]},
+                                    ("GET", GROUPS): [{"id": 52, "completionMethod": 1}]})
+        got = workouts.get_planned_session(app, 2577, type=4)
+        self.assertEqual(got["planType"], "ai")
+        self.assertEqual(got["exercises"][0]["sets"], [
+            {"reps": 5, "weight": 33.0, "side": None, "rest": 0},
+            {"reps": 5, "weight": None, "side": None, "rest": None}])
+        self.assertEqual([(r.method, r.url.path) for r in fake.requests], [("GET", AI), ("GET", GROUPS)])
+
+    def test_explicit_type_only_falls_back_on_confirmed_missing_resource_code(self):
+        for kind, primary, secondary, plan in ((4, AI, COURSE, PLAN),
+                                                 (1, COURSE, AI, {**PLAN, "isAICourse": True})):
+            app, fake = make_app(self, {("GET", primary): api_error(100026, "Resource removed"),
+                                        ("GET", secondary): plan, ("GET", GROUPS): []})
+            got = workouts.get_planned_session(app, 2577, type=kind)
+            self.assertEqual(got["planType"], "ai" if secondary == AI else "course")
+            self.assertEqual([r.url.path for r in fake.requests], [primary, secondary, GROUPS])
+
+    def test_explicit_ai_never_falls_back_on_invalid_payload_or_unrelated_errors(self):
+        for response, error in (({**PLAN, "id": "2577"}, ToolError), ({**PLAN, "id": 999}, ToolError),
+                                (PLAN, ToolError), (None, ToolError), (api_error(404, "Missing", 404), ToolError),
+                                (api_error(403, "Forbidden", 403), Rejected),
+                                (api_error(91, "Login expired"), AuthExpired)):
+            with self.subTest(response=response):
+                app, fake = make_app(self, {("GET", AI): response}, creds=replace(CREDS, password="synthetic-test"))
+                with self.assertRaises(error):
+                    workouts.get_planned_session(app, 2577, type=4)
+                self.assertEqual([(r.method, r.url.path) for r in fake.requests], [("GET", AI)])
+
     def test_numeric_id_connects_the_registered_tools_without_calendar_or_history(self):
         code = "c" * 24
         program = {"id": 77, "weekList": [{"name": "Week 1"}], "exclusivePlanWeekList": [{

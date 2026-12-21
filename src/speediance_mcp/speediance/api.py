@@ -21,7 +21,10 @@ PROGRAM_PAGE = 200
 COURSE_PAGE = 100
 CATALOG_MAX_PAGES = 100
 COURSE_PLAN_ROUTE = "/api/app/v2/course/info/{course_id}"
+AI_PLAN_ROUTE = "/api/app/aiCourse/info/{course_id}"
 PLAN_MISSING_CODE = 100026
+AI_CALENDAR_TYPE = 4
+PLAN_CALENDAR_TYPES = (1, 2, AI_CALENDAR_TYPE)
 
 
 class SessionNotFound(SpeedianceError):
@@ -33,11 +36,11 @@ class CatalogPageError(SpeedianceError):
 
 
 class PlanNotFound(SpeedianceError):
-    """The current official course id is unavailable."""
+    """The requested course prescription is unavailable."""
 
 
 class InvalidCoursePlan(SpeedianceError):
-    """The response is not a prescription for the requested official course."""
+    """The response is not a prescription for the requested course."""
 
 
 class SpeedianceAPI:
@@ -277,21 +280,37 @@ class SpeedianceAPI:
         return self.client.request("GET", path, params=params, allow_password_relogin=False)
 
     def course_plan(self, course_id: int) -> dict:
+        return self._get_course_plan(course_id, ai=False)
+
+    def calendar_course_plan(self, course_id: int, calendar_type: int) -> tuple[str, dict]:
+        """Try the explicitly requested route first; only 100026 permits the other route."""
+        ai = calendar_type == AI_CALENDAR_TYPE
+        try:
+            data = self._get_course_plan(course_id, ai=ai, retry_missing_resource=True)
+        except Rejected as exc:
+            if str(exc.code) != str(PLAN_MISSING_CODE):
+                raise
+            ai = not ai
+            data = self._get_course_plan(course_id, ai=ai)
+        return ("ai" if ai else "course"), data
+
+    def _get_course_plan(self, course_id: int, *, ai: bool, retry_missing_resource: bool = False) -> dict:
         if type(course_id) is not int or course_id <= 0:
             raise ValueError("course_id must be a positive integer from browse_programs.")
+        route = AI_PLAN_ROUTE if ai else COURSE_PLAN_ROUTE
         try:
-            data = self._catalog_get(COURSE_PLAN_ROUTE.format(course_id=course_id), {"weightConfig": 1})
+            data = self._catalog_get(route.format(course_id=course_id), {"weightConfig": 1})
         except NotFound as exc:
             raise PlanNotFound() from exc
         except Rejected as exc:
-            if str(exc.code) == str(PLAN_MISSING_CODE):
+            if not retry_missing_resource and str(exc.code) == str(PLAN_MISSING_CODE):
                 raise PlanNotFound() from exc
             raise
         if data is None or data == {}:
             raise PlanNotFound()
         if (not isinstance(data, dict) or type(data.get("id")) is not int
-                or data["id"] != course_id or data.get("isAICourse") not in (None, False)):
-            raise InvalidCoursePlan("Speediance did not return the requested official course.")
+                or data["id"] != course_id or data.get("isAICourse") not in (None, ai)):
+            raise InvalidCoursePlan(f"Speediance did not return the requested {'AI plan' if ai else 'official course'}.")
         return data
 
     def course_exercise_groups(self, ids: list[int]) -> list[dict]:

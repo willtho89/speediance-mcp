@@ -6,7 +6,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
 from ..library import accessory_names, summarize_exercise, variant_id
-from ..speediance.api import InvalidCoursePlan, PlanNotFound
+from ..speediance.api import PLAN_CALENDAR_TYPES, InvalidCoursePlan, PlanNotFound
 from ..speediance.client import Rejected
 from ..speediance.course import course_actions, group_id, read_course
 from ..speediance.writes import build_template, read_template, sets_for_kind, validate_sets, verify
@@ -73,16 +73,27 @@ def get_workout(app, code: str) -> dict:
     return {**workout, "displayUnit": app.api.unit}
 
 
-def get_planned_session(app, course_id: Annotated[int, Field(strict=True, gt=0)]) -> dict:
-    """Read an official course's ordered exercises and prescribed sets. Pass the current numeric
-    courseId from browse_programs, not its stable courseCode. No booking or history is needed.
-    Weights already use displayUnit. AI plans and custom templates are not read by this tool.
+def get_planned_session(app, course_id: Annotated[int, Field(strict=True, gt=0)],
+                        type: Annotated[int, Field(strict=True)] | None = None) -> dict:
+    """Read ordered exercises and prescribed sets, with weights in displayUnit. Pass the current
+    numeric courseId from browse_programs (not courseCode) to read only an official course.
+    For a calendar booking, use the `courseId` and explicit calendar `type` (1 or 2 for an
+    official course, 4 for AI); see get_calendar's openWith. The AI payload is not live-verified.
+    This does not book the course or read completed sets; for templates use get_workout.
     """
-    if type(course_id) is not int or course_id <= 0:
-        raise ToolError("course_id must be a positive integer from browse_programs.")
+    if course_id.__class__ is not int or course_id <= 0:
+        raise ToolError("course_id must be a positive integer from browse_programs or get_calendar.")
+    if type is not None and (type.__class__ is not int or type not in PLAN_CALENDAR_TYPES):
+        raise ToolError("type must be a calendar type: 1, 2 or 4, or omit it for the official catalog.")
     try:
-        detail = app.api.course_plan(course_id)
+        if type is None:
+            plan_type, detail = "course", app.api.course_plan(course_id)
+        else:
+            plan_type, detail = app.api.calendar_course_plan(course_id, type)
     except PlanNotFound:
+        if type is not None:
+            raise ToolError(f"Plan {course_id} is unavailable. Use the courseId and type from get_calendar. "
+                            "AI plans may require an active Speediance subscription.") from None
         raise ToolError(f"Official course {course_id} is unavailable. Use browse_programs to find its "
                         "current courseId by title or stable courseCode.") from None
     except InvalidCoursePlan as exc:
@@ -90,7 +101,7 @@ def get_planned_session(app, course_id: Annotated[int, Field(strict=True, gt=0)]
     actions = course_actions(detail)
     ids = list(dict.fromkeys(gid for action in actions if (gid := group_id(action)) is not None))
     groups = app.api.course_exercise_groups(ids)
-    return {**read_course(detail, actions, groups), "planType": "course", "displayUnit": app.api.unit}
+    return {**read_course(detail, actions, groups), "planType": plan_type, "displayUnit": app.api.unit}
 
 
 def _as_int(value, field: str, number: int) -> int:

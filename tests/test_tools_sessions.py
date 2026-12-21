@@ -34,6 +34,28 @@ class TestCheckConnection(unittest.TestCase):
 
 
 class TestCalendar(unittest.TestCase):
+    def test_open_with_uses_the_right_identifier_without_replacing_raw_fields(self):
+        entries = [
+            {"courseId": 2577, "type": 4, "code": "not-a-template", "isReservation": True},
+            {"courseId": 24, "code": "course-without-type"},
+            {"templateId": 12, "code": "template", "isReservation": True},
+            {"courseId": 24, "trainingId": 900, "isFinish": True},
+            {"courseId": True, "code": "unknown"},
+        ]
+        routes = fx.standard_routes()
+        routes[("GET", "/api/app/v5/trainingCalendar/monthNew")] = [{
+            "date": "2026-08-31", "trainingPlanList": entries}]
+        app, _ = make_app(self, routes)
+        days = {d["date"]: d for d in sessions.get_calendar(app, "2026-08")["days"]}
+        got = days["2026-08-31"]["trainingPlanList"]
+        self.assertEqual([p.get("openWith") for p in got], [
+            {"tool": "get_planned_session", "course_id": 2577, "type": 4},
+            {"tool": "get_planned_session", "course_id": 24},
+            {"tool": "get_workout", "code": "template"},
+            {"tool": "get_session_detail", "training_id": 900}, None])
+        self.assertEqual([{k: v for k, v in p.items() if k != "openWith"} for p in got], entries)
+        self.assertEqual(days["2026-08-29"]["trainingPlanList"][0]["openWith"]["tool"], "get_session_detail")
+
     def test_merges_completed_sessions_and_keeps_reservations(self):
         app, _ = make_app(self)
         days = {d["date"]: d for d in sessions.get_calendar(app, "2026-08")["days"]}
