@@ -156,6 +156,41 @@ class SpeedianceAPI:
             page += 1
         return out[:max_weeks]
 
+    # --- opt-in recovery and health -------------------------------------------
+    def _health_get(self, path: str, params=None) -> Any:
+        return self.client.request("GET", path, params=params, allow_password_relogin=False)
+
+    def physical_condition(self, date: str) -> dict:
+        return self._health_get("/api/mobile/userHealth/physicalCondition/detailByDate", {"dateStr": date}) or {}
+
+    def sleep(self, date: str) -> dict:
+        """The night that ended on date."""
+        return self._health_get("/api/mobile/userHealth/sleep", {"dateStr": date}) or {}
+
+    def sleep_standard(self) -> dict:
+        return self._health_get("/api/mobile/userHealth/sleepStandard") or {}
+
+    def wellness_full_day(self) -> dict:
+        return self._health_get("/api/mobile/userHealth/monitor/detail") or {}
+
+    def wellness_overnight(self) -> dict:
+        return self._health_get("/api/mobile/userHealth/monitor/index") or {}
+
+    def muscle_fatigue(self) -> list:
+        return self._health_get("/api/app/userDataStat/trainingMuscleDetail") or []
+
+    def part_fatigue(self) -> list:
+        return self._health_get("/api/app/userDataStat/trainingPartFatigueInfo") or []
+
+    def body_metrics(self) -> dict:
+        return self._health_get("/api/mobile/userHealth/newIndex/healthData") or {}
+
+    def health_scores(self) -> dict:
+        return self._health_get("/api/mobile/userHealth/newIndex/healthScore") or {}
+
+    def home_indicators(self) -> dict:
+        return self._health_get("/api/mobile/homePageInfo/topIndicatorVal") or {}
+
     # --- templates and calendar ----------------------------------------------
     def templates(self) -> list[dict]:
         return self.client.get("/api/app/v4/customTrainingTemplate/appPage",

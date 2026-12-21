@@ -27,6 +27,7 @@ EXPECTED_TOOLS = {
     "unschedule_workout", "get_training_stats", "compare_sessions", "browse_programs", "get_exercise",
     "list_accessories", "get_heart_rate", "get_muscle_balance",
     "log_off_machine_workout", "get_off_machine_log", "delete_off_machine_day", "get_planned_session",
+    "get_recovery", "get_readiness_trend", "get_body_metrics",
 }
 
 
