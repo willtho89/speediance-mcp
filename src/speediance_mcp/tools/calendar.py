@@ -35,7 +35,7 @@ def _booked_courses(app, date: str) -> list[dict]:
             continue
         if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
             raise SpeedianceError("Speediance returned invalid calendar entries.")
-        bookings.extend(entry for entry in entries if entry.get("isReservation") and entry.get("courseReservationId"))
+        bookings.extend(entry for entry in entries if entry.get("isReservation"))
     return bookings
 
 
@@ -50,7 +50,7 @@ def _reserve_course(app, date: str, code: str, add: bool) -> dict:
             raise ToolError(f"No official course with courseCode {code!r}. Find one with browse_programs.")
         name = row.get("courseTitle")
     else:
-        row = next((r for r in _booked_courses(app, date) if r.get("code") == code), None)
+        row = next((r for r in _booked_courses(app, date) if r.get("code") == code and r.get("courseReservationId")), None)
         if row is None:
             raise ToolError(f"No course {code!r} is booked on {date}. Check get_calendar.")
         name = row.get("title")
@@ -58,8 +58,11 @@ def _reserve_course(app, date: str, code: str, add: bool) -> dict:
     if not app.api.reserve_course(date, code, int(add)):
         raise ToolError(f"Speediance did not accept the course {'booking' if add else 'removal'} for {date}.")
     try:
-        present = any(r.get("code") == code or (not add and str(r["courseReservationId"]) == existing_id)
-                      for r in _booked_courses(app, date))
+        bookings = _booked_courses(app, date)
+        if add:
+            present = any(r.get("code") == code and r.get("courseReservationId") for r in bookings)
+        else:
+            present = any(r.get("code") == code or str(r.get("courseReservationId")) == existing_id for r in bookings)
     except SpeedianceError as exc:
         raise ToolError("Speediance accepted the request, but the calendar could not confirm the change. "
                         "Check the Speediance app before retrying.") from exc

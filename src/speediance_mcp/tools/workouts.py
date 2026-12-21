@@ -241,9 +241,14 @@ def _verified(app, body: dict, row: dict) -> dict:
     stored = app.api.template(row["code"])
     mismatches = []
     if isinstance(stored, dict):
+        compared = False
         for field in ("code", "id"):
-            if stored.get(field) is not None and row.get(field) is not None and str(stored[field]) != str(row[field]):
-                mismatches.append(f"Saved detail has a different template {field} than the listed row.")
+            if stored.get(field) not in (None, "") and row.get(field) not in (None, ""):
+                compared = True
+                if str(stored[field]) != str(row[field]):
+                    mismatches.append(f"Saved detail has a different template {field} than the listed row.")
+        if not compared:
+            mismatches.append("Saved detail has no comparable template id or code.")
     else:
         mismatches.append("Speediance returned no usable template detail after saving.")
     identities_match = not mismatches

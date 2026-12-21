@@ -75,6 +75,16 @@ class TestCalendarTools(unittest.TestCase):
         self.assertFalse(calendar.unschedule_workout(app, date, course_code="course")["verified"])
         self.assertEqual(len(fake.calls("POST", "/api/app/courseReservation")), 1)
 
+    def test_removal_is_not_confirmed_if_course_remains_without_reservation_id(self):
+        date = "2026-09-11"
+        old_row = {"courseReservationId": 42, "isReservation": True, "code": "course"}
+        fresh_row = {"code": "course", "isReservation": True}
+        rows = iter([[{"date": date, "trainingPlanList": [row]}] for row in (old_row, fresh_row)])
+        app, fake = make_app(self, {("GET", "/api/app/v5/trainingCalendar/monthNew"): lambda _: next(rows),
+                                    ("POST", "/api/app/courseReservation"): True})
+        self.assertFalse(calendar.unschedule_workout(app, date, course_code="course")["verified"])
+        self.assertEqual(len(fake.calls("POST", "/api/app/courseReservation")), 1)
+
     def test_removal_is_not_verified_from_calendar_day_without_date(self):
         date = "2026-09-11"
         old = [{"date": date, "trainingPlanList": [{"courseReservationId": 42, "isReservation": True, "code": "course"}]}]

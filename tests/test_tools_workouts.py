@@ -103,16 +103,18 @@ class TestWorkoutTools(unittest.TestCase):
             workouts.create_workout(app, "New", [{"group_id": 321, "sets": [{"reps": 8, "weight": 30, "mode": 99}]}])
         self.assertEqual(store.posts, [])
 
-    def test_update_does_not_verify_detail_from_a_different_template(self):
-        store = TemplateStore()
-        routes = store.routes()
-        path = ("GET", fx.TEMPLATE_DETAIL_PATH)
-        original = routes[path]
-        routes[path] = lambda r: ({**original(r), "id": 98765} if store.posts else original(r))
-        app, _ = make_app(self, routes)
-        result = workouts.update_workout(app, "a" * 24, name="Renamed")
-        self.assertFalse(result["verified"])
-        self.assertIn("id", " ".join(result["mismatches"]))
+    def test_update_does_not_verify_detail_with_wrong_or_missing_identity(self):
+        for overrides in ({"id": 98765}, {"id": None, "code": None}):
+            with self.subTest(overrides=overrides):
+                store = TemplateStore()
+                routes = store.routes()
+                path = ("GET", fx.TEMPLATE_DETAIL_PATH)
+                original = routes[path]
+                routes[path] = lambda r: ({**original(r), **overrides} if store.posts else original(r))
+                app, _ = make_app(self, routes)
+                result = workouts.update_workout(app, "a" * 24, name="Renamed")
+                self.assertFalse(result["verified"])
+                self.assertIn("id", " ".join(result["mismatches"]))
 
     def test_list_and_get(self):
         store = TemplateStore()

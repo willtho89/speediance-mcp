@@ -327,15 +327,15 @@ printf '%s\n' 'SPEEDIANCE_IMAGE=ghcr.io/willtho89/speediance-mcp:v0.2.0' > speed
 docker compose --env-file speediance-compose.env pull
 ```
 
-Reuse `--env-file speediance-compose.env` for every Compose invocation when using the downloaded
-image (including the MCP client). Alternatively, clone the version tag and run `docker compose
-build` in the checkout. Then sign in
-interactively (choose your own region, units and unused slot):
+Sign in interactively (choose your own region, units and unused slot):
 
 ```sh
-docker compose run --rm --no-deps speediance login --region EU --unit kg --no-remember
-docker compose run --rm --no-deps speediance status
+docker compose --env-file speediance-compose.env run --rm --no-deps speediance login --region EU --unit kg --no-remember
+docker compose --env-file speediance-compose.env run --rm --no-deps speediance status
 ```
+
+For a local build instead, clone `v0.2.0`, run `docker compose build` inside the checkout, then
+omit `--env-file speediance-compose.env` from the login, status and client commands.
 
 Choose your own region, unit, and unused client type, as for a native install. The image runs as
 UID/GID `10001`, and a named volume keeps `/data` across container replacement. Don't use

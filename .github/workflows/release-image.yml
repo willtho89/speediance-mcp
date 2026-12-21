@@ -59,6 +59,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Build and smoke the exact image to publish
+        shell: bash
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
           REVIEWED_COMMIT: ${{ inputs.reviewed_commit }}
@@ -90,6 +91,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Publish only the validated version tag
+        shell: bash
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
