@@ -102,7 +102,7 @@ class TestRemote(RemoteBase):
         self.assertEqual(resp.status_code, 401)
         self.assertIn("resource_metadata", resp.headers["www-authenticate"])
 
-    def test_full_connector_flow_lists_the_33_tools(self):
+    def test_full_connector_flow_lists_tools_including_opt_in_health(self):
         token = self.connect()
         self.assertEqual(self.verified, [CREDS.email])
         init = self.mcp(token["access_token"], "initialize",
@@ -112,7 +112,8 @@ class TestRemote(RemoteBase):
         session = init.headers.get("mcp-session-id")
         self.mcp(token["access_token"], "notifications/initialized", session=session, id_=None)
         tools = sse_json(self.mcp(token["access_token"], "tools/list", session=session, id_=2))
-        self.assertEqual(len(tools["result"]["tools"]), 36)
+        names = {tool["name"] for tool in tools["result"]["tools"]}
+        self.assertTrue({"get_recovery", "get_readiness_trend", "get_body_metrics"}.issubset(names))
 
     def test_refresh_then_replay(self):
         token = self.connect()

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import json
 import os
 import shutil
 import tempfile
@@ -58,7 +59,7 @@ class TestServer(unittest.TestCase):
     def test_calls_route_through_the_app(self):
         app, _ = make_app(self)
         result = asyncio.run(build_server(app).call_tool("get_training_stats", {"start": "2026-08-01", "end": "2026-08-31"}))
-        self.assertIn('"sessions": 4', result.content[0].text)
+        self.assertEqual(json.loads(result.content[0].text)["sessions"], 4)
 
     def test_expired_session_mid_conversation_says_how_to_fix(self):
         routes = fx.standard_routes()
