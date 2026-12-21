@@ -601,7 +601,7 @@ Tests are offline and use synthetic data only. Release CI tests Python 3.10–3.
 checks the wheel and sdist, and builds and smokes native AMD64 and ARM64 containers. A separate
 Apple Silicon workflow runs the same Python tests and installed stdio smoke for pull requests and
 pushes to `main`. Its results are visible in Actions; macOS runner availability does not gate a release.
-Investigate actual macOS test failures before releasing. See [the maintainer release checks](docs/releasing.md).
+Do not release with a confirmed, unresolved macOS test failure. See [the maintainer release checks](docs/releasing.md).
 
 Maintainers can run this manual check against a real account before a release:
 
