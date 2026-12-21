@@ -17,17 +17,59 @@ def _reserve(app, date: str, code: str, status: int) -> dict:
     return {"date": date, "code": row["code"], "name": row.get("name")}
 
 
-def schedule_workout(app, date: str, code: str, add: bool = True) -> dict:
-    """Put a saved template (by `code`, from list_my_workouts) on a day (YYYY-MM-DD), or take it off
-    with add=false."""
-    if not add:
-        return unschedule_workout(app, date, code)
-    return {"scheduled": True, **_reserve(app, date, code, 1)}
+def _booked_courses(app, date: str) -> list[dict]:
+    return [entry for day in _dict_rows(app.api.calendar(date[:7])) if day.get("date") == date
+            for entry in _dict_rows(day.get("trainingPlanList"))
+            if entry.get("isReservation") and entry.get("courseReservationId")]
 
 
-def unschedule_workout(app, date: str, code: str) -> dict:
-    """Take a scheduled template off a day (YYYY-MM-DD)."""
-    return {"unscheduled": True, **_reserve(app, date, code, 0)}
+def _reserve_course(app, date: str, code: str, add: bool) -> dict:
+    date = parse_date(date)
+    if add:
+        try:
+            row = next((r for r in app.api.courses() if r.get("code") == code), None)
+        except CatalogPageError as exc:
+            raise ToolError(str(exc)) from exc
+        if row is None:
+            raise ToolError(f"No official course with courseCode {code!r}. Find one with browse_programs.")
+        name = row.get("courseTitle")
+    else:
+        row = next((r for r in _booked_courses(app, date) if r.get("code") == code), None)
+        if row is None:
+            raise ToolError(f"No course {code!r} is booked on {date}. Check get_calendar.")
+        name = row.get("title")
+    if not app.api.reserve_course(date, code, int(add)):
+        raise ToolError(f"Speediance did not accept the course {'booking' if add else 'removal'} for {date}.")
+    present = any(r.get("code") == code for r in _booked_courses(app, date))
+    return {"date": date, "courseCode": code, "name": name, "verified": present == add}
+
+
+def _change_reservation(app, date: str, code: str | None, course_code: str | None, add: bool) -> dict:
+    if course_code is not None:
+        if code is not None or not isinstance(course_code, str) or not course_code.strip():
+            raise ToolError("Pass exactly one nonblank selector: `code` or `course_code`.")
+        reservation = _reserve_course(app, date, course_code.strip(), add)
+    else:
+        if code is None or not str(code).strip():
+            raise ToolError("Pass exactly one nonblank selector: `code` or `course_code`.")
+        reservation = _reserve(app, date, code, int(add))
+    return {("scheduled" if add else "unscheduled"): True, **reservation}
+
+
+def schedule_workout(app, date: str, code: str | None = None, add: bool = True,
+                     course_code: str | None = None) -> dict:
+    """Book a workout on a day (YYYY-MM-DD), or remove it with add=false. Pass exactly one
+    selector: `code` from list_my_workouts or `course_code` (courseCode from browse_programs).
+    Only book or remove a course when requested. For courses, check `verified` after the change.
+    """
+    return _change_reservation(app, date, code, course_code, add)
+
+
+def unschedule_workout(app, date: str, code: str | None = None, course_code: str | None = None) -> dict:
+    """Remove a booking from a day (YYYY-MM-DD). Use its template `code` or the official
+    course `code` from get_calendar as `course_code`, not both. For courses, check `verified`.
+    """
+    return _change_reservation(app, date, code, course_code, False)
 
 
 def _scalars(record: dict) -> dict:

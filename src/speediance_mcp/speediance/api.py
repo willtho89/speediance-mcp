@@ -171,6 +171,10 @@ class SpeedianceAPI:
         return self.client.post("/api/app/templateReservation", {
             "status": int(status), "deviceType": self.device_type, "thatDay": date, "templateCode": code})
 
+    def reserve_course(self, date: str, code: str, status: int) -> Any:
+        return self.client.post("/api/app/courseReservation", {
+            "status": status, "deviceType": self.device_type, "thatDay": date, "courseCode": code})
+
     # --- exercise library ----------------------------------------------------
     def accessories(self) -> list[dict]:
         if self._accessories is None:
