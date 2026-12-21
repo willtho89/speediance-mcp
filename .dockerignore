@@ -1,0 +1,10 @@
+# Build context allowlist: never send credentials, an export, or an exercise cache to Docker.
+**
+!Dockerfile
+!pyproject.toml
+!README.md
+!LICENSE
+!src/
+!src/**
+**/__pycache__/
+**/*.py[cod]

@@ -1,0 +1,17 @@
+services:
+  speediance:
+    build: .
+    image: ${SPEEDIANCE_IMAGE:-speediance-mcp:local}
+    init: true
+    stdin_open: true
+    tty: false
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:mode=1777,noexec,nosuid,nodev
+    volumes:
+      - data:/data
+
+volumes:
+  data:
