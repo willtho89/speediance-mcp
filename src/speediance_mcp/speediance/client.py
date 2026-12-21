@@ -10,6 +10,8 @@ import os
 import re
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta
 from typing import Any, Callable
 
@@ -53,6 +55,10 @@ class SpeedianceError(Exception):
 
 class AuthExpired(SpeedianceError):
     """Not logged in, or the token was invalidated (e.g. by a phone sign-in)."""
+
+
+def _account_scope(creds: Credentials | None) -> tuple | None:
+    return (creds.user_id, creds.region, creds.device_type, creds.unit) if creds else None
 
 
 class LoginFailed(SpeedianceError):
@@ -126,6 +132,32 @@ class SpeedianceClient:
         self._auth_lock = threading.Lock()
         self._on_credentials = on_credentials
         self._reload_credentials = reload_credentials
+        self._pinned_scope: ContextVar[tuple | None] = ContextVar("template_account_scope", default=None)
+
+    @contextmanager
+    def pin_template_scope(self):
+        scope = self._pinned_scope.get() or _account_scope(self.creds)
+        if scope is None:
+            raise AuthExpired("Not logged in to Speediance.")
+        token = self._pinned_scope.set(scope)
+        try:
+            self._check_scope(self.creds)
+            yield
+        finally:
+            self._pinned_scope.reset(token)
+
+    def _check_scope(self, creds: Credentials | None) -> None:
+        scope = self._pinned_scope.get()
+        if scope is None:
+            return
+        disk = self._reload_credentials() if self._reload_credentials else creds
+        if self.region != scope[1] or _account_scope(creds) != scope or _account_scope(disk) != scope:
+            raise SpeedianceError("Speediance account, region, device or unit changed during the template operation.")
+
+    @property
+    def template_settings(self) -> tuple[int, str]:
+        scope = self._pinned_scope.get() or _account_scope(self.creds)
+        return (scope[2], scope[3]) if scope else (1, "kg")
 
     @property
     def language(self) -> str:
@@ -141,7 +173,8 @@ class SpeedianceClient:
                     now = self._clock()
             self._last = now
 
-    def _headers(self, auth: bool, login_as: str | None = None, language: str | None = None) -> dict[str, str]:
+    def _headers(self, creds: Credentials | None, login_as: str | None = None,
+                 language: str | None = None) -> dict[str, str]:
         app_type, version_code = CLIENT_TYPES[login_as] if login_as else ("SOFTWARE", VERSION_CODE)
         headers = {
             "Timestamp": str(int(time.time() * 1000)),
@@ -150,26 +183,35 @@ class SpeedianceClient:
             "Content-Type": "application/json",
             "User-Agent": USER_AGENT,
             "App_type": app_type,
-            "Accept-Language": resolve_language(language) if language is not None else self.language,
+            "Accept-Language": resolve_language(language) if language is not None else resolve_language(
+                creds.language if creds else self.language),
             **_tz_headers(),
         }
-        if auth and self.creds:
-            headers["App_user_id"] = self.creds.user_id
-            headers["Token"] = self.creds.token
+        if creds:
+            headers["App_user_id"] = creds.user_id
+            headers["Token"] = creds.token
         return headers
 
     def request(self, method: str, path: str, *, params=None, json=None, auth: bool = True,
                 _retry: bool = True, _login_as: str | None = None, language: str | None = None,
-                allow_password_relogin: bool = True) -> Any:
+                allow_password_relogin: bool = True, require_success_status: bool = False,
+                require_write_ack: bool = False) -> Any:
         if auth and not self.creds:
             raise AuthExpired("Not logged in to Speediance.")
         self._throttle()
-        sent_token = self.creds.token if auth and self.creds else None
+        creds = self.creds if auth else None
+        if auth:
+            self._check_scope(creds)
+        if auth and not creds:
+            raise AuthExpired("Not logged in to Speediance.")
+        sent_token = creds.token if creds else None
         try:
             resp = self._http.request(method, path, params=params, json=json,
-                                      headers=self._headers(auth, _login_as, language))
+                                      headers=self._headers(creds, _login_as, language))
         except httpx2.TransportError as exc:
             raise SpeedianceError(f"Could not reach Speediance: {exc}") from exc
+        if auth:
+            self._check_scope(self.creds)
         if resp.status_code == 404:
             raise NotFound(f"Speediance has no route {method} {path}")
         if resp.status_code >= 500:
@@ -181,23 +223,34 @@ class SpeedianceClient:
         is_dict = isinstance(body, dict)
         code = body.get("code") if is_dict else None
         message = (body.get("message") or body.get("msg") or "") if is_dict else ""
+        if require_success_status and is_dict and "code" in body and type(code) is not int:
+            raise SpeedianceError("Speediance returned an invalid response code.")
         if resp.status_code == 401 or code in AUTH_CODES:
             if auth and _retry and self._relogin(sent_token, allow_password=allow_password_relogin):
                 return self.request(method, path, params=params, json=json, auth=auth, _retry=False,
-                                    allow_password_relogin=allow_password_relogin, language=language)
+                                    allow_password_relogin=allow_password_relogin, language=language,
+                                    require_success_status=require_success_status, require_write_ack=require_write_ack)
             raise AuthExpired(message or "Speediance login expired.")
         if code == DISPLACED_CODE and auth:
-            client_type = self.creds.client_type if self.creds else DEFAULT_CLIENT_TYPE
+            client_type = creds.client_type if creds else DEFAULT_CLIENT_TYPE
             if (_retry and self._relogin(sent_token, allow_password=allow_password_relogin
                                          and client_type in RELOGIN_ON_DISPLACEMENT)):
                 return self.request(method, path, params=params, json=json, auth=auth, _retry=False,
-                                    allow_password_relogin=allow_password_relogin, language=language)
+                                    allow_password_relogin=allow_password_relogin, language=language,
+                                    require_success_status=require_success_status, require_write_ack=require_write_ack)
             raise AuthExpired(f"Speediance was signed in elsewhere with the same client type ({client_type}), "
                               "which ended this session.")
         if code not in (None, 0):
             if "do not have access" in message.lower():
                 raise WrongNamespace(message)
             raise Rejected(code, message, status_code=resp.status_code)
+        if require_success_status:
+            if not resp.is_success:
+                raise SpeedianceError(f"Speediance returned HTTP {resp.status_code}.")
+            if is_dict and body.get("success", True) is not True:
+                raise SpeedianceError("Speediance did not report success.")
+        if require_write_ack and not (body is True or (is_dict and type(code) is int and code == 0)):
+            raise SpeedianceError("Speediance returned no valid acknowledgement for the template change.")
         return body.get("data") if is_dict else body
 
     def get(self, path: str, params=None, *, language: str | None = None) -> Any:
@@ -217,6 +270,7 @@ class SpeedianceClient:
         device's slot (code 90 on the phone's or the machine's client type) — `allow_password=False`
         skips it there."""
         with self._auth_lock:
+            self._check_scope(self.creds)
             if self.creds and self.creds.token != stale_token:
                 return True  # another thread already refreshed the token
             if self._reload_credentials:
@@ -227,9 +281,10 @@ class SpeedianceClient:
                     # that with the password this process still holds in memory.
                     return False
                 if disk.token and disk.token != stale_token:
+                    self._check_scope(disk)
                     self.creds = disk
                     return True
-            if not allow_password:
+            if not allow_password or self._pinned_scope.get() is not None:
                 return False
             if not (self.creds and self.creds.password):
                 return False

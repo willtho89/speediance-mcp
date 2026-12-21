@@ -1,0 +1,544 @@
+from __future__ import annotations
+
+import asyncio
+import unittest
+from dataclasses import replace
+
+import httpx2
+from mcp.server.mcpserver.exceptions import ToolError
+
+from speediance_mcp.config import save_credentials
+from speediance_mcp.server import build_server
+from speediance_mcp.speediance.client import AuthExpired
+from speediance_mcp.tools import calendar, workouts
+from tests import fixtures as fx
+from tests.helpers import CREDS, api_error, make_app
+from tests.test_tools_workouts import PUSH, TemplateStore
+
+
+DATE = "2026-09-01"
+MONTH_PATH = "/api/app/v5/trainingCalendar/monthNew"
+
+
+class TestTemplateIdentity(unittest.TestCase):
+    def test_code_id_collision_refuses_every_targeted_mutation_without_writes(self):
+        rows = [{"id": 7, "code": "42"}, {"id": 42, "code": "other"}]
+        actions = {
+            "delete": lambda app, handle: workouts.delete_workout(app, handle),
+            "update": lambda app, handle: workouts.update_workout(app, handle, name="Edited"),
+            "schedule": lambda app, handle: calendar.schedule_workout(app, DATE, handle),
+            "schedule_remove": lambda app, handle: calendar.schedule_workout(app, DATE, handle, add=False),
+            "unschedule": lambda app, handle: calendar.unschedule_workout(app, DATE, handle),
+        }
+        for order, template_rows in enumerate((rows, rows[::-1])):
+            for handle in (42, "42"):
+                for name, action in actions.items():
+                    with self.subTest(order=order, handle=handle, action=name):
+                        routes = fx.standard_routes()
+                        routes.update({
+                            ("GET", fx.TEMPLATES_PATH): template_rows,
+                            ("GET", fx.TEMPLATE_DETAIL_PATH): lambda r: {
+                                **fx.TEMPLATE_9001,
+                                **next(row for row in rows if row["code"] == r.url.params["code"]),
+                            },
+                            ("POST", fx.SAVE_TEMPLATE_PATH): True,
+                            ("DELETE", fx.DELETE_TEMPLATE_PATH): True,
+                            ("POST", fx.RESERVE_PATH): True,
+                        })
+                        app, fake = make_app(self, routes)
+                        self.addCleanup(self.assert_no_writes, fake)
+                        with self.assertRaisesRegex(ToolError, "ambiguous"):
+                            action(app, handle)
+
+    def test_get_rejects_the_same_collision_before_reading_detail(self):
+        rows = [{"id": 7, "code": "42"}, {"id": 42, "code": "other"}]
+        for template_rows in (rows, rows[::-1]):
+            with self.subTest(rows=template_rows):
+                routes = fx.standard_routes()
+                routes[("GET", fx.TEMPLATES_PATH)] = template_rows
+                app, fake = make_app(self, routes)
+                with self.assertRaisesRegex(ToolError, "ambiguous"):
+                    workouts.get_workout(app, "42")
+                self.assertEqual(fake.calls("GET", fx.TEMPLATE_DETAIL_PATH), [])
+
+    def test_invalid_snapshots_and_duplicate_selected_identities_refuse_delete(self):
+        row = {"id": 1, "code": "target"}
+        for rows in (None, {}, False, "", [row, None], [row, row],
+                     [row, {"id": "1", "code": "different"}], [row, {"id": 2, "code": "target"}],
+                     *([row, {"id": invalid, "code": "unrelated"}]
+                       for invalid in (0, -1, True, 2.0, "02", "+2", " 2", "２", None)),
+                     [{**row, "deviceType": 2}],
+                     *([row, {"id": 2, "code": invalid}] for invalid in ("", "  ", 42, None))):
+            with self.subTest(rows=rows):
+                app, fake = make_app(self, {("GET", fx.TEMPLATES_PATH): rows,
+                                            ("DELETE", fx.DELETE_TEMPLATE_PATH): True})
+                self.addCleanup(self.assert_no_writes, fake)
+                with self.assertRaises(ToolError):
+                    workouts.delete_workout(app, "target")
+
+    def test_invalid_handles_do_not_match_real_rows(self):
+        rows = [{"id": 1, "code": "True"}, {"id": 2, "code": "1.0"}, {"id": 3, "code": "[]"}]
+        for handle in (True, 1.0, [], None, " \t", 0, -1):
+            with self.subTest(handle=handle):
+                app, fake = make_app(self, {("GET", fx.TEMPLATES_PATH): rows,
+                                            ("DELETE", fx.DELETE_TEMPLATE_PATH): True})
+                with self.assertRaises(ToolError):
+                    workouts.delete_workout(app, handle)
+                self.assertEqual(fake.requests, [])
+
+    def test_valid_handles_select_one_pair(self):
+        for handle, row in (("  stable  ", {"id": "7", "code": "stable"}),
+                            ("  7  ", {"id": 7, "code": "stable"}),
+                            (7, {"id": 7, "code": "stable"}),
+                            ("42", {"id": 7, "code": "42"}),
+                            (42, {"id": 7, "code": "42"}),
+                            ("42", {"id": 42, "code": "42"}),
+                            ("042", {"id": 42, "code": "042"}),
+                            (" exact ", {"id": 7, "code": " exact "})):
+            with self.subTest(handle=handle, row=row):
+                snapshots = iter([[row], []])
+                app, fake = make_app(self, {("GET", fx.TEMPLATES_PATH): lambda _: next(snapshots),
+                                            ("DELETE", fx.DELETE_TEMPLATE_PATH): True})
+                self.assertEqual(workouts.delete_workout(app, handle), {
+                    "deleted": True, "code": row["code"], "name": None,
+                })
+                request, = fake.calls("DELETE", fx.DELETE_TEMPLATE_PATH)
+                self.assertEqual(request.url.params["ids"], str(row["id"]))
+
+    def test_mcp_does_not_coerce_bool_or_float_to_a_template_id(self):
+        routes = fx.standard_routes()
+        row = {**fx.TEMPLATES[0], "id": 1}
+        routes[("GET", fx.TEMPLATES_PATH)] = [row]
+        routes[("GET", fx.TEMPLATE_DETAIL_PATH)] = {**fx.TEMPLATE_9001, "id": 1}
+        routes[("POST", fx.SAVE_TEMPLATE_PATH)] = True
+        app, fake = make_app(self, routes)
+        server = build_server(app)
+        for handle in (True, 1.0):
+            for name, args in (("delete_workout", {}), ("update_workout", {"name": "Edited"})):
+                with self.subTest(handle=handle, tool=name):
+                    with self.assertRaises(ToolError):
+                        asyncio.run(server.call_tool(name, {"template_id": handle, **args}))
+        self.assert_no_writes(fake)
+
+    def assert_no_writes(self, fake):
+        self.assertEqual([r for r in fake.requests if r.method in {"POST", "DELETE"}], [])
+
+
+class TestUpdateIdentity(unittest.TestCase):
+    def test_update_does_not_verify_a_conflicting_receipt(self):
+        code = fx.TEMPLATES[0]["code"]
+        for receipt in ({"deviceType": 2}, {"code": "different"}, {"id": 7}):
+            with self.subTest(receipt=receipt):
+                store = TemplateStore()
+                routes = store.routes()
+
+                def save(request):
+                    store.save(request)
+                    return receipt
+
+                routes[("POST", fx.SAVE_TEMPLATE_PATH)] = save
+                app, fake = make_app(self, routes)
+                try:
+                    result = workouts.update_workout(app, code, name="Edited")
+                except ToolError as exc:
+                    self.assertIn("before retrying", str(exc))
+                else:
+                    self.assertFalse(result["verified"])
+                    self.assertIn("receipt", " ".join(result["mismatches"]))
+                self.assertEqual(len(fake.calls("POST", fx.SAVE_TEMPLATE_PATH)), 1)
+
+    def test_conflicting_template_device_cannot_override_the_pinned_device(self):
+        code = fx.TEMPLATES[0]["code"]
+        for value in (2, "2", True, 1.0, "01", ""):
+            with self.subTest(value=value):
+                store = TemplateStore()
+                store.details[code]["deviceType"] = value
+                app, fake = make_app(self, store.routes())
+                with self.assertRaisesRegex(ToolError, "device"):
+                    workouts.update_workout(app, code, name="Edited")
+                self.assertEqual(fake.calls("POST", fx.SAVE_TEMPLATE_PATH), [])
+
+    def test_bad_detail_identity_prevents_update(self):
+        code = fx.TEMPLATES[0]["code"]
+        for identity in ({}, {"id": None, "code": code}, {"id": 9001, "code": None},
+                         {"id": "09001", "code": code}, {"id": 9001.0, "code": code},
+                         {"id": True, "code": code}, {"id": 9001, "code": ""},
+                         {"id": 9001, "code": code.upper()}, {"id": 42, "code": code}):
+            with self.subTest(identity=identity):
+                store = TemplateStore()
+                detail = store.details[code]
+                del detail["id"], detail["code"]
+                detail.update(identity)
+                app, fake = make_app(self, store.routes())
+                with self.assertRaises(ToolError):
+                    workouts.update_workout(app, code, name="Edited")
+                self.assertEqual(fake.calls("POST", fx.SAVE_TEMPLATE_PATH), [])
+
+    def test_detail_can_echo_one_matching_identity(self):
+        code = fx.TEMPLATES[0]["code"]
+        for identity in ({"id": "9001"}, {"code": code}):
+            with self.subTest(identity=identity):
+                store = TemplateStore()
+                detail = store.details[code]
+                del detail["id"], detail["code"]
+                detail.update(identity)
+                app, fake = make_app(self, store.routes())
+                self.assertTrue(workouts.update_workout(app, code, name="Edited")["verified"])
+                self.assertEqual(len(fake.calls("POST", fx.SAVE_TEMPLATE_PATH)), 1)
+
+    def test_prewrite_refresh_rejects_replaced_or_newly_ambiguous_template(self):
+        row = fx.TEMPLATES[0]
+        for latest in ([], [{**row, "id": 9002}], [{**row, "code": "other"}],
+                       [row, {"id": 7, "code": "9001"}], [row, {"id": 9001, "code": "other"}],
+                       [row, {"id": 7, "code": row["code"]}], [row, row], None):
+            with self.subTest(latest=latest):
+                store = TemplateStore()
+                routes = store.routes()
+                snapshots = iter([[row], latest, [row]])
+                routes[("GET", fx.TEMPLATES_PATH)] = lambda _: next(snapshots)
+                app, fake = make_app(self, routes)
+                with self.assertRaises(ToolError):
+                    workouts.update_workout(app, "9001", name="Edited")
+                self.assertEqual(fake.calls("POST", fx.SAVE_TEMPLATE_PATH), [])
+
+    def test_postwrite_missing_ambiguous_or_malformed_row_does_not_read_detail_again(self):
+        row = fx.TEMPLATES[0]
+        edited = {**row, "name": "Edited"}
+        for readback in ([], [edited, edited], [edited, {**edited, "id": 42}],
+                         [edited, {**edited, "code": "other"}], [edited, None], False):
+            with self.subTest(readback=readback):
+                store = TemplateStore()
+                routes = store.routes()
+                snapshots = iter([[row], [row], readback])
+                routes[("GET", fx.TEMPLATES_PATH)] = lambda _: next(snapshots)
+                app, fake = make_app(self, routes)
+                got = workouts.update_workout(app, 9001, name="Edited")
+                self.assertEqual((got["id"], got["code"], got["name"], got["verified"], got["exercises"]),
+                                 (row["id"], row["code"], None, False, 1))
+                self.assertTrue(got["mismatches"])
+                self.assertIn("before retrying", got["warning"])
+                self.assertEqual(len(fake.calls("POST", fx.SAVE_TEMPLATE_PATH)), 1)
+                self.assertEqual(len(fake.calls("GET", fx.TEMPLATE_DETAIL_PATH)), 1)
+
+    def test_postwrite_malformed_supplied_identity_is_not_verified(self):
+        row = fx.TEMPLATES[0]
+        for invalid in ({"id": None}, {"code": " "}, {"id": 9001.0}, {"id": "09001"}, {"deviceType": 2}):
+            with self.subTest(invalid=invalid):
+                store = TemplateStore()
+                routes = store.routes()
+                detail = routes[("GET", fx.TEMPLATE_DETAIL_PATH)]
+                routes[("GET", fx.TEMPLATE_DETAIL_PATH)] = lambda r: {
+                    **detail(r), **(invalid if store.posts else {}),
+                }
+                app, fake = make_app(self, routes)
+                got = workouts.update_workout(app, row["code"], name="Edited")
+                self.assertIs(got["verified"], False)
+                self.assertEqual(len(fake.calls("POST", fx.SAVE_TEMPLATE_PATH)), 1)
+
+    def test_postwrite_unsuccessful_detail_http_status_is_not_verified(self):
+        store = TemplateStore()
+        routes = store.routes()
+        detail = routes[("GET", fx.TEMPLATE_DETAIL_PATH)]
+
+        def respond(request):
+            data = detail(request)
+            return httpx2.Response(409, json={"code": 0, "data": data}) if store.posts else data
+
+        routes[("GET", fx.TEMPLATE_DETAIL_PATH)] = respond
+        app, fake = make_app(self, routes)
+        result = workouts.update_workout(app, 9001, name="Edited")
+        self.assertIs(result["verified"], False)
+        self.assertEqual(len(fake.calls("POST", fx.SAVE_TEMPLATE_PATH)), 1)
+
+
+class TestCreateIdentity(unittest.TestCase):
+    def test_create_checks_a_save_receipt_that_supplies_identity(self):
+        for receipt, verified in (({"id": "9002"}, True), ({"id": 8}, False),
+                                  ({"code": "another"}, False), ({"id": True}, False),
+                                  ({"deviceType": 2}, False)):
+            with self.subTest(receipt=receipt):
+                store = TemplateStore()
+                routes = store.routes()
+
+                def save(request):
+                    store.save(request)
+                    return receipt
+
+                routes[("POST", fx.SAVE_TEMPLATE_PATH)] = save
+                app, fake = make_app(self, routes)
+                if verified:
+                    self.assertTrue(workouts.create_workout(app, "New", PUSH[:1])["verified"])
+                else:
+                    with self.assertRaisesRegex(ToolError, "receipt.*before retrying"):
+                        workouts.create_workout(app, "New", PUSH[:1])
+                    self.assertFalse(fake.calls("GET", fx.TEMPLATE_DETAIL_PATH))
+                self.assertEqual(len(fake.calls("POST", fx.SAVE_TEMPLATE_PATH)), 1)
+
+    def test_create_refuses_unknown_or_duplicate_baseline_before_any_write(self):
+        row = fx.TEMPLATES[0]
+        for baseline in (None, {}, False, [None], [row, row], [row, {**row, "id": 7}],
+                         [row, {**row, "code": "different"}], [{**row, "id": True}]):
+            with self.subTest(baseline=baseline):
+                store = TemplateStore()
+                routes = store.routes()
+                routes[("GET", fx.TEMPLATES_PATH)] = lambda _: store.rows if store.posts else baseline
+                app, fake = make_app(self, routes)
+                with self.assertRaises(ToolError):
+                    workouts.create_workout(app, "New", PUSH[:1])
+                self.assertEqual(fake.calls("POST", fx.SAVE_TEMPLATE_PATH), [])
+
+    def test_create_attributes_by_new_code_and_id_not_the_highest_same_name_id(self):
+        store = TemplateStore()
+        original = {**store.rows[0], "name": "New"}
+        store.rows = [original]
+        store.next_id = 7
+        routes = store.routes()
+
+        def save(request):
+            result = store.save(request)
+            original["id"] = 9999  # concurrent edit reissued the old template ID
+            store.rows.append({"id": 9998, "code": "different", "name": "Different"})
+            return result
+
+        routes[("POST", fx.SAVE_TEMPLATE_PATH)] = save
+        app, fake = make_app(self, routes)
+        got = workouts.create_workout(app, "New", PUSH[:1])
+        self.assertEqual((got["id"], got["verified"]), (7, True))
+        self.assertEqual(len(fake.calls("POST", fx.SAVE_TEMPLATE_PATH)), 1)
+
+    def test_create_refuses_ambiguous_malformed_or_reused_identity_after_one_write(self):
+        row = fx.TEMPLATES[0]
+        added = {"id": 7, "code": "new", "name": "New"}
+        for readback in (None, False, {}, [None], [{**row, "id": 7, "name": "New"}],
+                         [{**added, "id": "9001"}], [row, added, added],
+                         [row, added, {**added, "id": 8}], [row, added, {**added, "code": "another"}],
+                         [row, added, {**added, "id": 8, "code": "another"}]):
+            with self.subTest(readback=readback):
+                store = TemplateStore()
+                routes = store.routes()
+                routes[("GET", fx.TEMPLATES_PATH)] = lambda _: readback if store.posts else [row]
+                app, fake = make_app(self, routes)
+                with self.assertRaisesRegex(ToolError, "before retrying"):
+                    workouts.create_workout(app, "New", PUSH[:1])
+                self.assertEqual(len(fake.calls("POST", fx.SAVE_TEMPLATE_PATH)), 1)
+                self.assertEqual(fake.calls("GET", fx.TEMPLATE_DETAIL_PATH), [])
+
+
+class TestDeleteIdentity(unittest.TestCase):
+    def test_error_envelope_with_empty_readback_is_not_proof_of_deletion(self):
+        row = {"id": 7, "code": "target"}
+        invalid = httpx2.Response(200, json={"code": 0, "success": False, "data": []})
+        snapshots = iter([[row], invalid])
+        app, fake = make_app(self, {("GET", fx.TEMPLATES_PATH): lambda _: next(snapshots),
+                                    ("DELETE", fx.DELETE_TEMPLATE_PATH): True})
+        with self.assertRaisesRegex(ToolError, "before retrying"):
+            workouts.delete_workout(app, "target")
+        self.assertEqual(len(fake.calls("DELETE", fx.DELETE_TEMPLATE_PATH)), 1)
+
+    def test_delete_is_not_confirmed_if_either_identity_remains_or_readback_is_invalid(self):
+        row = {"id": 7, "code": "target"}
+        for readback in ([row], [{"id": 42, "code": "target"}], [{"id": "7", "code": "other"}],
+                         None, False, {}, [None], [{"id": 42.0, "code": "other"}]):
+            with self.subTest(readback=readback):
+                snapshots = iter([[row], readback])
+                app, fake = make_app(self, {("GET", fx.TEMPLATES_PATH): lambda _: next(snapshots),
+                                            ("DELETE", fx.DELETE_TEMPLATE_PATH): True})
+                with self.assertRaisesRegex(ToolError, "before retrying"):
+                    workouts.delete_workout(app, "target")
+                self.assertEqual(len(fake.calls("DELETE", fx.DELETE_TEMPLATE_PATH)), 1)
+                self.assertEqual(len(fake.calls("GET", fx.TEMPLATES_PATH)), 2)
+
+    def test_delete_does_not_report_success_after_negative_response(self):
+        for negative in (False, 0, api_error(7, "Rejected"), api_error(0, "Rejected", status=409)):
+            with self.subTest(negative=negative):
+                snapshots = iter([[{"id": 7, "code": "target"}], []])
+                app, fake = make_app(self, {("GET", fx.TEMPLATES_PATH): lambda _: next(snapshots),
+                                            ("DELETE", fx.DELETE_TEMPLATE_PATH): negative})
+                with self.assertRaisesRegex(ToolError, "before retrying"):
+                    workouts.delete_workout(app, "target")
+                self.assertEqual(len(fake.calls("DELETE", fx.DELETE_TEMPLATE_PATH)), 1)
+
+
+class TestTemplateWriteAuth(unittest.TestCase):
+    def test_auth_recovery_cannot_switch_identity_scope_before_or_after_delete(self):
+        row = {"id": 7, "code": "target"}
+        for change in ({"user_id": "2002"}, {"device_type": 2}, {"unit": "kg"}, {"region": "EU"}):
+            for after_write in (False, True):
+                with self.subTest(change=change, after_write=after_write):
+                    def templates(request):
+                        if request.headers["Token"] != CREDS.token:
+                            return [] if after_write else [row]
+                        if after_write and not fake.calls("DELETE", fx.DELETE_TEMPLATE_PATH):
+                            return [row]
+                        save_credentials(replace(CREDS, token="synthetic-other-scope", **change), app.home)
+                        return api_error(91, "Expired")
+
+                    app, fake = make_app(self, {("GET", fx.TEMPLATES_PATH): templates,
+                                                ("DELETE", fx.DELETE_TEMPLATE_PATH): True})
+                    with self.assertRaises((ToolError, AuthExpired)) as caught:
+                        workouts.delete_workout(app, "target")
+                    if after_write:
+                        self.assertIn("before retrying", str(caught.exception))
+                    self.assertEqual(len(fake.calls("DELETE", fx.DELETE_TEMPLATE_PATH)), int(after_write))
+                    self.assertTrue(all(r.headers["Token"] == CREDS.token for r in fake.requests))
+
+    def test_same_scope_token_rotation_can_recover_the_read_but_not_repeat_the_write(self):
+        def templates(request):
+            if request.headers["Token"] == CREDS.token:
+                save_credentials(replace(CREDS, token="synthetic-refresh"), app.home)
+                return api_error(91, "Expired")
+            return [] if fake.calls("DELETE", fx.DELETE_TEMPLATE_PATH) else [{"id": 7, "code": "target"}]
+
+        app, fake = make_app(self, {("GET", fx.TEMPLATES_PATH): templates, ("DELETE", fx.DELETE_TEMPLATE_PATH): True})
+        self.assertTrue(workouts.delete_workout(app, "target")["deleted"])
+        request, = fake.calls("DELETE", fx.DELETE_TEMPLATE_PATH)
+        self.assertEqual(request.headers["Token"], "synthetic-refresh")
+
+    def test_redirect_or_transport_failure_does_not_send_another_write(self):
+        def transport_failure(request):
+            raise httpx2.ReadError("Synthetic lost response", request=request)
+
+        for answer in (httpx2.Response(307, headers={"Location": fx.DELETE_TEMPLATE_PATH}),
+                       httpx2.Response(308, headers={"Location": fx.DELETE_TEMPLATE_PATH}), transport_failure):
+            with self.subTest(answer=answer):
+                app, fake = make_app(self, {("GET", fx.TEMPLATES_PATH): [{"id": 7, "code": "target"}],
+                                            ("DELETE", fx.DELETE_TEMPLATE_PATH): answer})
+                with self.assertRaisesRegex(ToolError, "before retrying"):
+                    workouts.delete_workout(app, "target")
+                self.assertEqual(len(fake.calls("DELETE", fx.DELETE_TEMPLATE_PATH)), 1)
+
+    def test_api_does_not_replay_template_writes_after_auth_failure(self):
+        actions = {("POST", fx.SAVE_TEMPLATE_PATH): lambda api: api.save_template({"name": "New"}),
+                   ("DELETE", fx.DELETE_TEMPLATE_PATH): lambda api: api.delete_template(7),
+                   ("POST", fx.RESERVE_PATH): lambda api: api.reserve(DATE, "target", 1)}
+        disk = replace(CREDS, token="synthetic-rotated-token")
+        for error in (api_error(91, "Expired"), api_error(90, "Displaced"), api_error(0, "Expired", status=401)):
+            for (method, path), action in actions.items():
+                with self.subTest(method=method, path=path, error=error.json()):
+                    def respond(request):
+                        if request.headers["Token"] == CREDS.token:
+                            return error
+                        return True
+
+                    app, fake = make_app(self, {(method, path): respond})
+                    api = app.api
+                    save_credentials(disk, app.home)  # triggers real auth replay unless the write opts out
+                    with self.assertRaises(AuthExpired):
+                        action(api)
+                    self.assertEqual([r.headers["Token"] for r in fake.calls(method, path)], [CREDS.token])
+
+
+class TestCustomReservations(unittest.TestCase):
+    row = {"id": 7, "code": "42", "name": "Pull Day"}
+    booking = {"type": 3, "templateId": "7", "code": "42", "isReservation": True, "isFinish": 0}
+
+    def app_with_calendar(self, readback, accepted=True):
+        return make_app(self, {("GET", fx.TEMPLATES_PATH): [self.row], ("POST", fx.RESERVE_PATH): accepted,
+                               ("GET", MONTH_PATH): readback})
+
+    def test_legacy_template_booking_with_id_and_code_but_no_type(self):
+        entry = {k: v for k, v in self.booking.items() if k != "type"}
+        app, fake = self.app_with_calendar([{"date": DATE, "trainingPlanList": [entry]}])
+        self.assertTrue(calendar.schedule_workout(app, DATE, "42")["scheduled"])
+        self.assertEqual(len(fake.calls("POST", fx.RESERVE_PATH)), 1)
+
+    def test_day_flag_and_duplicate_target_rows_cannot_contradict_verified_booking_state(self):
+        for add, flag, entries in (
+            (True, False, [self.booking]), (False, True, []),
+            (True, True, [self.booking, {**self.booking, "isReservation": False}]),
+        ):
+            with self.subTest(add=add, flag=flag, entries=entries):
+                app, fake = self.app_with_calendar([
+                    {"date": DATE, "isReservationDay": flag, "trainingPlanList": entries},
+                ])
+                with self.assertRaisesRegex(ToolError, "before retrying"):
+                    calendar.schedule_workout(app, DATE, "42", add=add)
+                self.assertEqual(len(fake.calls("POST", fx.RESERVE_PATH)), 1)
+
+    def test_completed_entry_cannot_hide_a_course_template_conflict(self):
+        for fields in ({"type": 1, "courseId": 99}, {"type": 3, "courseReservationId": 99}):
+            with self.subTest(fields=fields):
+                entry = {**self.booking, "isFinish": True, **fields}
+                app, fake = self.app_with_calendar([{"date": DATE, "trainingPlanList": [entry]}])
+                with self.assertRaisesRegex(ToolError, "before retrying"):
+                    calendar.unschedule_workout(app, DATE, "42")
+                self.assertEqual(len(fake.calls("POST", fx.RESERVE_PATH)), 1)
+
+    def test_unrecognized_success_envelopes_do_not_confirm_unschedule(self):
+        for body in ({}, {"success": False}, {"data": True}, {"code": False}, {"code": 0, "success": False}):
+            with self.subTest(body=body):
+                app, fake = self.app_with_calendar([], httpx2.Response(200, json=body))
+                with self.assertRaisesRegex(ToolError, "before retrying"):
+                    calendar.unschedule_workout(app, DATE, "42")
+                self.assertEqual(len(fake.calls("POST", fx.RESERVE_PATH)), 1)
+                self.assertFalse(fake.calls("GET", MONTH_PATH))
+
+    def test_booking_matches_either_identity_when_the_other_is_absent(self):
+        for omitted in (None, "templateId", "code"):
+            with self.subTest(omitted=omitted):
+                entry = {key: value for key, value in self.booking.items() if key != omitted}
+                app, fake = self.app_with_calendar([{"date": DATE, "trainingPlanList": [entry]}])
+                self.assertEqual(calendar.schedule_workout(app, DATE, " 7 "),
+                                 {"scheduled": True, "date": DATE, "code": "42", "name": "Pull Day"})
+                self.assertEqual(len(fake.calls("POST", fx.RESERVE_PATH)), 1)
+                readback, = fake.calls("GET", MONTH_PATH)
+                self.assertEqual(readback.url.params["date"], DATE[:7])
+                self.assertLess(fake.requests.index(fake.calls("POST", fx.RESERVE_PATH)[0]),
+                                fake.requests.index(readback))
+
+    def test_booking_does_not_count_completed_unreserved_or_official_rows(self):
+        for entries in ([], [{**self.booking, "isFinish": 1}], [{**self.booking, "isReservation": False}],
+                        [{**self.booking, "type": 1, "templateId": 0, "courseId": 7}],
+                        [{"type": 3, "templateId": 22, "code": "other", "isReservation": True}]):
+            with self.subTest(entries=entries):
+                app, fake = self.app_with_calendar([{"date": DATE, "trainingPlanList": entries}])
+                with self.assertRaisesRegex(ToolError, "before retrying"):
+                    calendar.schedule_workout(app, DATE, 42)
+                self.assertEqual(len(fake.calls("POST", fx.RESERVE_PATH)), 1)
+
+    def test_removal_preserves_response_and_ignores_completed_and_official_rows(self):
+        entries = [{**self.booking, "isFinish": 1},
+                   {"type": 1, "code": self.row["code"], "isReservation": True, "courseId": 7}]
+        app, fake = self.app_with_calendar([{"date": DATE, "trainingPlanList": entries}])
+        self.assertEqual(calendar.unschedule_workout(app, DATE, "42"),
+                         {"unscheduled": True, "date": DATE, "code": "42", "name": "Pull Day"})
+        self.assertEqual(len(fake.calls("POST", fx.RESERVE_PATH)), 1)
+        self.assertEqual(len(fake.calls("GET", MONTH_PATH)), 1)
+
+    def test_removal_does_not_succeed_while_either_identity_is_still_booked(self):
+        for omitted in (None, "templateId", "code"):
+            with self.subTest(omitted=omitted):
+                entry = {key: value for key, value in self.booking.items() if key != omitted}
+                app, fake = self.app_with_calendar([{"date": DATE, "trainingPlanList": [entry]}])
+                with self.assertRaisesRegex(ToolError, "before retrying"):
+                    calendar.schedule_workout(app, DATE, "42", add=False)
+                self.assertEqual(len(fake.calls("POST", fx.RESERVE_PATH)), 1)
+
+    def test_malformed_calendar_cannot_confirm_booking_or_removal(self):
+        day = {"date": DATE, "trainingPlanList": [self.booking]}
+        invalid_entries = [None, {}, self.booking, [None], [self.booking, self.booking]]
+        invalid_entries += [[{**self.booking, **bad}] for bad in (
+            {"templateId": "07"}, {"templateId": 7.0}, {"templateId": None}, {"code": None},
+            {"templateId": 8}, {"code": "another"}, {"isReservation": "false"}, {"type": "3"},
+            {"isFinish": "0"}, {"type": 1}, {"type": 3, "courseReservationId": 42},
+        )]
+        invalid_entries.extend([[{k: v for k, v in self.booking.items() if k not in fields}]
+                                for fields in (("isReservation",), ("type", "templateId"))])
+        invalid_calendars = [None, False, {}, [{}], [{"date": DATE}], [day, day],
+                             [{**day, "date": "2026-08-31"}],
+                             *([{**day, "trainingPlanList": entries}] for entries in invalid_entries)]
+        for readback in invalid_calendars:
+            for add in (True, False):
+                with self.subTest(readback=readback, add=add):
+                    app, fake = self.app_with_calendar(readback)
+                    with self.assertRaisesRegex(ToolError, "before retrying"):
+                        calendar.schedule_workout(app, DATE, "42", add=add)
+                    self.assertEqual(len(fake.calls("POST", fx.RESERVE_PATH)), 1)
+
+    def test_negative_reservation_reply_does_not_turn_into_claimed_success(self):
+        for accepted in (False, api_error(0, "Rejected", status=409)):
+            with self.subTest(accepted=accepted):
+                app, fake = self.app_with_calendar([], accepted=accepted)
+                with self.assertRaisesRegex(ToolError, "before retrying"):
+                    calendar.unschedule_workout(app, DATE, "42")
+                self.assertEqual(len(fake.calls("POST", fx.RESERVE_PATH)), 1)

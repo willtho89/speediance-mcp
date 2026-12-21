@@ -59,11 +59,11 @@ class SpeedianceAPI:
 
     @property
     def unit(self) -> str:
-        return self.client.creds.unit if self.client.creds else "kg"
+        return self.client.template_settings[1]
 
     @property
     def device_type(self) -> int:
-        return self.client.creds.device_type if self.client.creds else 1
+        return self.client.template_settings[0]
 
     def today(self) -> dt.date:
         return self._today()
@@ -139,9 +139,10 @@ class SpeedianceAPI:
         return self.client.get("/api/mobile/v2/report/userTrainingDataStat",
                                params={"startDate": start, "endDate": end}) or {}
 
-    def calendar(self, month: str, *, require_list: bool = False) -> list:
-        data = self.client.get("/api/app/v5/trainingCalendar/monthNew",
-                               params={"date": month, "selectedDeviceType": self.device_type})
+    def calendar(self, month: str, *, require_list: bool = False, require_success_status: bool = False) -> list:
+        data = self.client.request("GET", "/api/app/v5/trainingCalendar/monthNew",
+                                   params={"date": month, "selectedDeviceType": self.device_type},
+                                   require_success_status=require_success_status)
         if require_list and not isinstance(data, list):
             raise SpeedianceError("Speediance returned an invalid calendar.")
         return data or []
@@ -197,22 +198,35 @@ class SpeedianceAPI:
         return self._health_get("/api/mobile/homePageInfo/topIndicatorVal") or {}
 
     # --- templates and calendar ----------------------------------------------
-    def templates(self) -> list[dict]:
-        return self.client.get("/api/app/v4/customTrainingTemplate/appPage",
-                               params={"pageNo": 1, "pageSize": -1, "deviceTypes": self.device_type}) or []
+    def templates(self, *, require_list: bool = False) -> list[dict]:
+        data = self.client.request("GET", "/api/app/v4/customTrainingTemplate/appPage",
+                                   params={"pageNo": 1, "pageSize": -1, "deviceTypes": self.device_type},
+                                   require_success_status=require_list)
+        if require_list and not isinstance(data, list):
+            raise SpeedianceError("Speediance returned an invalid workout template list.")
+        return data or []
 
-    def template(self, code: str) -> dict | None:
-        return self.client.get("/api/app/v3/customTrainingTemplate/detailByCode", params={"code": code})
+    def template(self, code: str, *, require_success_status: bool = False) -> dict | None:
+        return self.client.request("GET", "/api/app/v3/customTrainingTemplate/detailByCode", params={"code": code},
+                                   require_success_status=require_success_status)
+
+    def _template_write(self, method: str, path: str, *, params=None, json=None) -> Any:
+        # A fresh authentication token does not make re-sending a possibly applied write safe.
+        data = self.client.request(method, path, params=params, json=json, _retry=False,
+                                   require_success_status=True, require_write_ack=True)
+        if (data is not None and not data) or (isinstance(data, dict) and data.get("success", True) is not True):
+            raise SpeedianceError("Speediance did not accept the template change.")
+        return data
 
     def save_template(self, body: dict) -> Any:
         """Save a build_template body, which is in the display unit; wire_body converts it."""
-        return self.client.post("/api/app/v2/customTrainingTemplate", wire_body(body, self.unit))
+        return self._template_write("POST", "/api/app/v2/customTrainingTemplate", json=wire_body(body, self.unit))
 
     def delete_template(self, template_id) -> None:
-        self.client.delete("/api/app/customTrainingTemplate", params={"ids": int(template_id)})
+        self._template_write("DELETE", "/api/app/customTrainingTemplate", params={"ids": int(template_id)})
 
     def reserve(self, date: str, code: str, status: int) -> Any:
-        return self.client.post("/api/app/templateReservation", {
+        return self._template_write("POST", "/api/app/templateReservation", json={
             "status": int(status), "deviceType": self.device_type, "thatDay": date, "templateCode": code})
 
     def reserve_course(self, date: str, code: str, status: int) -> Any:
