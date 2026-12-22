@@ -9,8 +9,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        include:
+          - {os: ubuntu-latest, python: '3.13.18'}
+          - {os: ubuntu-latest, python: '3.14.11'}
+          - {os: ubuntu-latest, python: '3.15.3'}
+          # 3.13.18 is source-only; 3.13.17 is the last Windows binary in setup-python.
+          - {os: windows-latest, python: '3.13.17'}
+          - {os: windows-latest, python: '3.14.11'}
+          - {os: windows-latest, python: '3.15.3'}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -39,7 +45,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
-          python-version: '3.13'
+          python-version: '3.13.18'
       - run: python -m pip install build 'hatchling>=1.24'
       - run: python scripts/check-package.py
       - run: python -m build --no-isolation

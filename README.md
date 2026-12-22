@@ -85,8 +85,10 @@ real training:
 
 ## Install
 
-You need **Python 3.10 or newer**. Check with `python3 --version` (Windows: `py --version`).
-Get Python from [python.org](https://www.python.org/downloads/) if needed.
+Current source builds require **Python 3.13 or newer** and are tested on CPython 3.13, 3.14 and 3.15.
+Python 3.10–3.12 are no longer supported for new builds. Upgrade Python before installing from source
+or updating beyond the v0.2.0 wheel linked below. Check with `python3 --version` (Windows: `py --version`)
+and get a current stable patch from [python.org](https://www.python.org/downloads/) if needed.
 
 The easiest way is **pipx**, which installs the command in its own isolated environment:
 
@@ -604,7 +606,7 @@ python3 -m venv .venv
 .venv/bin/python -m unittest discover -s tests -t . -v
 ```
 
-Tests are offline and use synthetic data only. Release CI tests Python 3.10–3.14 on Linux and Windows,
+Tests are offline and use synthetic data only. Release CI tests CPython 3.13, 3.14 and 3.15 on Linux and Windows,
 checks the wheel and sdist, and builds and smokes native AMD64 and ARM64 containers. A separate
 Apple Silicon workflow runs the same Python tests and installed stdio smoke for pull requests and
 pushes to `main`. Its results are visible in Actions; macOS runner availability does not gate a release.

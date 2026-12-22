@@ -28,6 +28,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.13.18'
       - name: Require the reviewed SHA and matching version tag
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
@@ -58,6 +61,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.13.18'
       - name: Build and smoke the exact image to publish
         shell: bash
         env:

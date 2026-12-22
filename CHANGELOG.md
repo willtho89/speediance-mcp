@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- New builds require Python 3.13 or newer; Python 3.10–3.12 are no longer supported.
+  CI tests the three latest stable CPython series: 3.13, 3.14 and 3.15.
+
 ## 0.2.0
 
 The fork retains the `speediance-mcp` command, package name, data paths, and standard stdio and OAuth HTTP modes. See [installation and rollback](README.md#upgrade-and-run-in-a-container).
