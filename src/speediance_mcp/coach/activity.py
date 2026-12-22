@@ -75,7 +75,7 @@ def completed(
 ) -> tuple[dict[int, tuple[date, JsonObject]], bool]:
     """Merge a day or month by training ID. A conflict excludes only that ID."""
     sessions: dict[int, tuple[date, JsonObject]] = {}
-    calendar_rows: dict[int, JsonObject] = {}
+    evidence: dict[tuple[int, bool], JsonObject] = {}
     rejected: set[int] = set()
     uncertain = False
 
@@ -92,10 +92,20 @@ def completed(
         try:
             if ident in rejected:
                 raise ValueError
-            if not from_history:
-                calendar_rows[ident] = row
-            elif ident in calendar_rows and positive_id(row.get("type")) == 5:
-                if not calendar.custom_entry(calendar_rows[ident]):
+            # Compare categories inside each feed before mapping calendar 3 to history 5.
+            previous = evidence.get((ident, from_history), {})
+            if any(k in previous and k in row and str(previous[k]) != str(row[k])
+                   for k in ("type", "courseId", "courseReservationId", "code", "templateId")):
+                raise ValueError
+            combined = {**previous, **row}
+            evidence[ident, from_history] = combined
+            raw = evidence.get((ident, False))
+            if raw is not None:
+                kind = positive_id(raw.get("type"))
+                custom = kind == 3 or positive_id(raw.get("templateId")) is not None
+                history_kind = positive_id(evidence.get((ident, True), {}).get("type"))
+                if ((custom or history_kind == 5) and not calendar.custom_entry(raw)) or (
+                        custom and history_kind is not None and history_kind != 5):
                     raise ValueError
             start, end = session_times(row, zone, now, day=day)
             if ident in sessions:

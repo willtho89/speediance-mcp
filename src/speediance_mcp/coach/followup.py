@@ -172,6 +172,9 @@ def run(app: App, now: datetime, settings: Jobs, state: JsonObject, save: Callab
         return ""
     name = settings.schedule[target.weekday()]
     state.update(day=str(day), target=str(target))
+    source_ids = {source.template_id} if source.template_id is not None else set()
+    source_codes: set[str] = set()
+    copy_source: tuple[int, str] | None = None
 
     def begin_write(operation: str, status: str, **identity: int | str) -> None:
         if occupied():
@@ -198,9 +201,16 @@ def run(app: App, now: datetime, settings: Jobs, state: JsonObject, save: Callab
                         return True
                     for row in matching:
                         start, end = session_times(row, zone, now, day=day)
+                        if "templateId" in row:
+                            template_id = positive_id(row["templateId"])
+                            if template_id is None:
+                                return True
+                            source_ids.add(template_id)
+                        if "code" in row:
+                            if not isinstance(row["code"], str) or not row["code"].strip():
+                                return True
+                            source_codes.add(row["code"])
                         if (not calendar.completed_session(row) or not calendar.custom_entry(row)
-                                or ("templateId" in row and (not positive_id(row["templateId"])
-                                    or (source.template_id and positive_id(row["templateId"]) != source.template_id)))
                                 or (start and start.isoformat() != source.start)
                                 or (end and end.isoformat() != source.end)
                                 or ("trainingTime" in row and positive_id(row["trainingTime"]) != source.duration)
@@ -208,6 +218,10 @@ def run(app: App, now: datetime, settings: Jobs, state: JsonObject, save: Callab
                             return True
                 elif plans:
                     return True
+            if len(source_ids) > 1 or len(source_codes) > 1:
+                return True
+            if copy_source and (source_ids - {copy_source[0]} or source_codes - {copy_source[1]}):
+                return True
             # Future reservations can be present in history alone. A later entry
             # blocks the whole interval and can never become the source here.
             fresh = list(read_history(app.api, today - DAY, target, zone))
@@ -249,6 +263,8 @@ def run(app: App, now: datetime, settings: Jobs, state: JsonObject, save: Callab
             begin_write("create", "creating")
 
         if pair is None and name == name.strip() and not state.get("copy_seen") and not conflicts(rows):
+            if source.title == source_name:
+                copy_source = expected_source
             plan = derive_plan(app, settings, rows)
             if plan:
                 try:

@@ -644,6 +644,45 @@ class TestJobs(unittest.TestCase):
                     self.assertEqual(len(fake.calls("POST", fx.RESERVE_PATH)), int(valid))
                     self.assertEqual(jobs.run(app, settings, "status", day), "yes" if valid else "unknown")
 
+    def test_conflicting_calendar_categories_are_rejected_in_either_order(self):
+        from speediance_mcp.coach import jobs
+
+        for extra, valid in (({"type": 4}, False), ({"courseId": 2577}, False), ({"trainingTime": 1800}, True)):
+            for reverse in (False, True):
+                with self.subTest(extra=extra, reverse=reverse):
+                    app, fake, settings, _, history, _ = self.followup_fixture()
+                    plans = [dict(trainingId=5000, isFinish=1, **fields) for fields in ({"type": 3}, extra)]
+                    if reverse:
+                        plans.reverse()
+                    day = "2026-08-31"
+                    fake.routes["GET", MONTH_PATH] = [{"date": day, "trainingPlanList": plans}]
+                    self.assertEqual(jobs.run(app, settings, "status", day), "yes" if valid else "unknown")
+                    self.assertEqual(bool(tools.get_calendar(app, "2026-08")["days"]), valid)
+                    self.assert_no_posts(fake)
+
+    def test_copy_uses_the_same_template_as_the_completed_session_when_named_alike(self):
+        for feed in ("history", "calendar"):
+            for template_id in (42, 9001):
+                with self.subTest(feed=feed, template_id=template_id):
+                    app, fake, settings, today, history, _ = self.followup_fixture(derive=True)
+                    if feed == "history":
+                        history[0]["templateId"] = template_id
+                    else:
+                        month = fake.routes["GET", MONTH_PATH]
+                        def calendar(req, month=month, template_id=template_id):
+                            rows = month(req)
+                            for row in rows:
+                                if row["date"] == "2026-08-31":
+                                    row["trainingPlanList"] = [{"trainingId": 5000, "isFinish": 1, "type": 3,
+                                                                "templateId": template_id}]
+                            return rows
+                        fake.routes["GET", MONTH_PATH] = calendar
+                    result = followup.run(app, noon(today), settings, {}, lambda _: None)
+                    if template_id == 9001:
+                        self.assertIn("Booked", result)
+                    else:
+                        self.assert_no_posts(fake)
+
     def test_conflicting_calendar_times_cannot_confirm_the_same_session(self):
         from speediance_mcp.coach import jobs
 
