@@ -193,7 +193,7 @@ def run(app: App, now: datetime, settings: Jobs, state: JsonObject, save: Callab
                     if len(matching) > 1:
                         return True
                     for row in matching:
-                        start, end = session_times(row, zone, now)
+                        start, end = session_times(row, zone, now, day=day)
                         if (not calendar.completed_session(row)
                                 or (start and start.isoformat() != source.start)
                                 or (end and end.isoformat() != source.end)

@@ -542,6 +542,31 @@ class TestJobs(unittest.TestCase):
                     self.assertEqual(bool(tools.get_calendar(app, DATE[:7])["days"]), expected == "yes")
                 self.assert_no_posts(fake)
 
+    def test_calendar_without_start_requires_a_possible_positive_interval_after_merging(self):
+        from speediance_mcp.coach import jobs
+
+        duration = {"trainingTime": 1800}
+        early = {"endTime": f"{DATE}T00:05Z"}
+        for now, fields, expected in (("00:05", [duration], "unknown"),
+                                      ("00:30", [duration], "yes"),
+                                      ("00:30", [early, duration], "unknown"),
+                                      ("00:30", [duration, early], "unknown"),
+                                      ("00:30", [{"endTime": f"{DATE}T00:00Z"}], "unknown"),
+                                      ("00:30", [{"endTime": f"{DATE}T00:30Z"}, duration], "yes"),
+                                      ("00:05", [{}], "yes")):
+            with self.subTest(now=now, fields=fields):
+                app, fake = setup(self)
+                plans = [dict(trainingId=5010, isFinish=1, **values) for values in fields]
+                fake.routes["GET", MONTH_PATH] = [{"date": DATE, "trainingPlanList": plans}]
+                fake.routes["GET", fx.HISTORY_PATH] = []
+                with patch("speediance_mcp.coach.jobs.datetime") as clock, patch(
+                    "speediance_mcp.coach.tools.datetime", clock
+                ):
+                    clock.now.return_value = datetime.fromisoformat(f"{DATE}T{now}Z")
+                    self.assertEqual(jobs.run(app, self.settings(app.home), "status", DATE), expected)
+                    self.assertEqual(bool(tools.get_calendar(app, DATE[:7])["days"]), expected == "yes")
+                self.assert_no_posts(fake)
+
     def test_partial_session_evidence_must_form_one_consistent_interval(self):
         from speediance_mcp.coach import jobs
 

@@ -28,7 +28,9 @@ def _timestamp(value: object) -> datetime:
     return datetime.fromisoformat(value)
 
 
-def session_times(row: JsonObject, zone: tzinfo, now: datetime) -> tuple[datetime | None, datetime | None]:
+def session_times(
+    row: JsonObject, zone: tzinfo, now: datetime, *, day: date | None = None,
+) -> tuple[datetime | None, datetime | None]:
     """Validate all supplied times. Calendar entries can have a finish flag alone."""
     start = _timestamp(row["startTime"]) if "startTime" in row else None
     end = _timestamp(row["endTime"]) if "endTime" in row else None
@@ -37,14 +39,21 @@ def session_times(row: JsonObject, zone: tzinfo, now: datetime) -> tuple[datetim
     start = _local_time(start, zone) if start else None
     end = _local_time(end, zone) if end else None
     cutoff = _local_time(now, zone).astimezone(UTC)
-    if (start and start.astimezone(UTC) >= cutoff) or (end and end.astimezone(UTC) > cutoff):
+    latest = end.astimezone(UTC) if end else cutoff
+    if latest > cutoff:
         raise ValueError("Session has not finished yet.")
-    if start and end and start.astimezone(UTC) >= end.astimezone(UTC):
+    if day is not None and start and start.date() != day:
+        raise ValueError("Session started on another local day.")
+    # Calendar dates describe starts. Bound even a duration-only record by
+    # local midnight and now, including after merging complementary fields.
+    earliest = start.astimezone(UTC) if start else None
+    if earliest is None and day is not None:
+        earliest = datetime.combine(day, time.min, zone).astimezone(UTC)
+    if earliest is not None and earliest >= latest:
         raise ValueError("Inconsistent source session timestamps.")
     if "trainingTime" in row:
         seconds = positive_id(row["trainingTime"])
-        latest_end = end.astimezone(UTC) if end else cutoff
-        if not seconds or (start and timedelta(seconds=seconds) > latest_end - start.astimezone(UTC)):
+        if not seconds or (earliest is not None and timedelta(seconds=seconds) > latest - earliest):
             raise ValueError("Unconfirmed session duration.")
     return start, end
 
@@ -80,15 +89,9 @@ def completed(
             rejected.add(ident)
             return
         try:
-            start, end = session_times(row, zone, now)
-            if day > now.date() or (start and start.date() != day) or ident in rejected:
+            if ident in rejected:
                 raise ValueError
-            if not start and end:
-                # The calendar day is the start day. Overnight sessions may end later.
-                earliest = datetime.combine(day, time.min, zone).astimezone(UTC)
-                duration = timedelta(seconds=positive_id(row.get("trainingTime")) or 0)
-                if end.date() < day or end.astimezone(UTC) - duration < earliest:
-                    raise ValueError
+            start, end = session_times(row, zone, now, day=day)
             if ident in sessions:
                 previous_day, other = sessions[ident]
                 other_start, other_end = session_times(other, zone, now)
@@ -98,7 +101,7 @@ def completed(
                     raise ValueError
                 # A start and end from different feeds must also form one valid interval.
                 row = {**other, **row}
-                session_times(row, zone, now)
+                session_times(row, zone, now, day=day)
             sessions[ident] = day, row
         except (ValueError, OverflowError):
             rejected.add(ident)
