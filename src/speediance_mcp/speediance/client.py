@@ -167,8 +167,8 @@ def _check_complete_snapshot(
         for metadata in (obj, obj.get("pagination")):
             if not isinstance(metadata, dict):
                 continue
-            if (_has_partial_marker(metadata) or metadata.get("complete") is False
-                    or metadata.get("isComplete") is False or str(metadata.get("pageNo", 1)) != "1"):
+            if (_has_partial_marker(metadata) or metadata.get("complete", True) is not True
+                    or metadata.get("isComplete", True) is not True or str(metadata.get("pageNo", 1)) != "1"):
                 raise SpeedianceError(partial)
             if "totalPages" in metadata:
                 pages = str(metadata["totalPages"])

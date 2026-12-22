@@ -398,6 +398,12 @@ def create_workout(app: App, name: str, exercises: list[JsonObject]) -> JsonObje
     return {**_verified(app, body, created[0]), **avoided, **_fact_guard(app)}
 
 
+def _check_preserved_exercise_count(row: TemplateRow, count: int) -> None:
+    reported = row["actionNum"]
+    if reported is not None and str(reported) != str(count):
+        raise ToolError("The template detail and list disagree on the number of exercises. Fetch it again before renaming.")
+
+
 @pin_template_scope
 def update_workout(
     app: App, template_id: TemplateHandle, name: str | None = None, exercises: list[JsonObject] | None = None,
@@ -423,8 +429,8 @@ def update_workout(
         unused = stored_actions(detail)
     except ValueError as exc:
         raise ToolError(f"Can't safely update template {template_id!r}: {exc}.") from None
-    if exercises is None and row.get("actionNum") is not None and str(row["actionNum"]) != str(len(unused)):
-        raise ToolError("The template detail and list disagree on the number of exercises. Fetch it again before renaming.")
+    if exercises is None:
+        _check_preserved_exercise_count(row, len(unused))
     specs = _specs_from_stored(app, unused) if exercises is None else _resolve_specs(app, exercises, unused)
     avoided = _avoided_flags(app, specs)
     # Only a newly-supplied name is cleaned/validated; an unchanged existing name (possibly
@@ -440,8 +446,11 @@ def update_workout(
         body["totalCapacity"] = total
 
     latest = template_rows(app)
-    if template_pair(select_template(app, template_id, rows=latest)) != template_pair(row):
+    latest_row = select_template(app, template_id, rows=latest)
+    if template_pair(latest_row) != template_pair(row):
         raise ToolError(f"The template changed while it was being read. {REFRESH_TEMPLATES}")
+    if exercises is None:
+        _check_preserved_exercise_count(latest_row, len(unused))
     before_codes = {r["code"] for r in latest}
     try:
         receipt = app.api.save_template(body)

@@ -245,6 +245,12 @@ class TestUpdateIdentity(unittest.TestCase):
             yield 200, {}, complete, {**complete, "pagination": marker}
         yield 200, {}, {"totalPages": 1}, {"pagination": {"totalPages": 0}}
         yield 200, {}, {"pagination": {"totalPages": 2}}, complete
+        for flag, value in (("complete", "false"), ("isComplete", 0)):
+            marker = {**complete, flag: value}
+            yield 200, {}, marker, complete
+            yield 200, {}, {**complete, "pagination": marker}, complete
+            yield 200, {}, complete, marker
+            yield 200, {}, complete, {**complete, "pagination": marker}
 
     def test_partial_detail_cannot_drop_an_exercise_when_renaming(self):
         for status, headers, envelope, data in self.partial_details():
@@ -399,6 +405,31 @@ class TestUpdateIdentity(unittest.TestCase):
                     workouts.update_workout(app, "9001", name="Edited")
                 self.assertEqual(fake.calls("POST", fx.SAVE_TEMPLATE_PATH), [])
 
+    def test_prewrite_refresh_checks_exercise_count_when_preserving_stored_exercises(self):
+        for latest_count, exercises, blocked in ((2, None, True), ("1", None, False), (2, PUSH[:2], False)):
+            with self.subTest(latest_count=latest_count, replacement=exercises is not None):
+                store = TemplateStore()
+                row = store.rows[0]
+                routes = store.routes()
+                routes[("GET", fx.TEMPLATES_PATH)] = responses([
+                    [row], [{**row, "actionNum": latest_count}], [{**row, "name": "Edited"}],
+                ])
+                app, fake = make_app(self, routes)
+                if blocked:
+                    try:
+                        with self.assertRaisesRegex(ToolError, "disagree on the number of exercises"):
+                            workouts.update_workout(app, row["code"], name="Edited")
+                    finally:
+                        self.assertEqual(fake.calls("POST", fx.SAVE_TEMPLATE_PATH), [])
+                    self.assertEqual(len(fake.calls("GET", fx.TEMPLATES_PATH)), 2)
+                else:
+                    result = workouts.update_workout(app, row["code"], name="Edited", exercises=exercises)
+                    self.assertTrue(result["verified"])
+                    post, = store.posts
+                    self.assertEqual(post["id"], row["id"])
+                    self.assertEqual(len(post["actionLibraryList"]), 1 if exercises is None else len(exercises))
+                    self.assertEqual(len(fake.calls("POST", fx.SAVE_TEMPLATE_PATH)), 1)
+
     def test_postwrite_missing_ambiguous_or_malformed_row_does_not_read_detail_again(self):
         row = fx.TEMPLATES[0]
         edited = {**row, "name": "Edited"}
@@ -532,8 +563,9 @@ class TestDeleteIdentity(unittest.TestCase):
     def incomplete_list_flags(count):
         complete = {"pageNo": 1, "totalPages": 1, "totalCount": count, "hasMore": False}
         for flag, other in (("complete", "isComplete"), ("isComplete", "complete")):
-            yield {**complete, flag: False, "pagination": {**complete, other: True}}
-            yield {**complete, other: True, "pagination": {**complete, flag: False}}
+            for value in (False, 0, "false", None, 1, "true"):
+                yield {**complete, flag: value, "pagination": {**complete, other: True}}
+                yield {**complete, other: True, "pagination": {**complete, flag: value}}
 
     def test_partial_template_list_cannot_authorize_deletion(self):
         row = {"id": 7, "code": "42"}  # A missing row could have numeric ID 42.
@@ -597,7 +629,7 @@ class TestDeleteIdentity(unittest.TestCase):
                     with self.assertRaisesRegex(ToolError, "workout template list"):
                         workouts.delete_workout(app, 42)
                 finally:
-                    self.assertEqual([r.method for r in fake.requests], ["GET"])
+                    self.assertEqual(fake.calls("DELETE", fx.DELETE_TEMPLATE_PATH), [])
 
     def test_explicit_partial_metadata_cannot_confirm_deletion(self):
         row = {"id": 7, "code": "target"}
