@@ -41,9 +41,10 @@ def session_times(row: JsonObject, zone: tzinfo, now: datetime) -> tuple[datetim
         raise ValueError("Session has not finished yet.")
     if start and end and start.astimezone(UTC) >= end.astimezone(UTC):
         raise ValueError("Inconsistent source session timestamps.")
-    if start and not end and "trainingTime" in row:
+    if "trainingTime" in row:
         seconds = positive_id(row["trainingTime"])
-        if not seconds or start.astimezone(UTC) + timedelta(seconds=seconds) > cutoff:
+        latest_end = end.astimezone(UTC) if end else cutoff
+        if not seconds or (start and timedelta(seconds=seconds) > latest_end - start.astimezone(UTC)):
             raise ValueError("Unconfirmed session duration.")
     return start, end
 

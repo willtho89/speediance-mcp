@@ -44,6 +44,9 @@ class TestCoach(unittest.TestCase):
             "create_workout", "update_workout", "schedule_workout", "unschedule_workout",
             "log_off_machine_workout", "mark_exercise", "set_preferences", "remember_fact",
         })
+        self.assertEqual({t.name for t in available if t.annotations.destructive_hint}, {
+            "update_workout", "unschedule_workout", "mark_exercise", "set_preferences", "remember_fact",
+        })
         self.assertFalse(any(t.name.startswith(("delete", "login", "followup")) for t in available))
         self.assertEqual(set(tools.check_connection(app)), {"connected", "region", "displayUnit"})
         detail = tools.get_session_detail(app, 5001)
@@ -414,6 +417,28 @@ class TestJobs(unittest.TestCase):
         fake.routes["POST", fx.SAVE_TEMPLATE_PATH] = save
         followup.run(app, noon(today), settings, {}, lambda _: None)
         self.assertEqual([r.url.path for r in fake.requests if r.method == "POST"], [fx.SAVE_TEMPLATE_PATH])
+
+    def test_active_duration_must_fit_the_elapsed_time_for_reads_and_writes(self):
+        from speediance_mcp.coach import jobs
+
+        for derive in (False, True):
+            for seconds, done in ((3600, False), (61, False), (60, True), (45, True)):
+                with self.subTest(derive=derive, seconds=seconds):
+                    app, fake, settings, _, history, _ = self.followup_fixture(derive=derive)
+                    history[0].update(trainingTime=seconds, endTime="2026-08-31T11:01")
+                    now = datetime.fromisoformat("2026-08-31T11:05Z")
+                    with patch("speediance_mcp.coach.jobs.datetime") as clock, patch(
+                        "speediance_mcp.coach.tools.datetime", clock
+                    ):
+                        clock.now.return_value = now
+                        status = jobs.run(app, settings, "status", "2026-08-31")
+                        self.assertEqual(status, "yes" if done else "unknown")
+                        self.assertEqual(bool(tools.get_calendar(app, "2026-08")["days"]), done)
+                    result = followup.run(app, now, settings, {}, lambda _: None)
+                    if done:
+                        self.assertIn("Booked", result)
+                    else:
+                        self.assert_no_posts(fake)
 
     def test_partial_session_evidence_must_form_one_consistent_interval(self):
         from speediance_mcp.coach import jobs

@@ -28,7 +28,8 @@ def training_server(app: App) -> MCPServer[object]:
     server: MCPServer[object] = MCPServer(name="Speediance Training", version=__version__, log_level="WARNING")
     for action in (*READS, *WRITES):
         read = action in READS
-        annotations = ToolAnnotations(read_only_hint=read, destructive_hint=False, idempotent_hint=read)
+        additive = action.__name__ in {"create_workout", "schedule_workout", "log_off_machine_workout"}
+        annotations = ToolAnnotations(read_only_hint=read, destructive_hint=not (read or additive), idempotent_hint=read)
         server.tool(annotations=annotations)(bind(action, app))
     return server
 
