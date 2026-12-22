@@ -130,6 +130,37 @@ class TestStrengthAssessment(unittest.TestCase):
                 self.assertEqual(movements[0]["bestSet"], {"date": "2026-07-20", "weight": 60.0, "reps": 10})
                 self.assertEqual(movements[0]["sessions"], 2 if free_id == "321" else 1)
 
+    def test_comparison_includes_exactly_the_last_90_calendar_days(self):
+        rows = [
+            {**fx.HISTORY[1], "trainingId": 90, "startTime": "2026-06-02 23:59:59"},
+            {**fx.HISTORY[1], "trainingId": 89, "startTime": "2026-06-03 00:00:00"},
+            {**fx.HISTORY[1], "trainingId": 1, "startTime": "2026-08-31 23:59:59"},
+        ]
+        # A server ignoring the requested dates must not fill the scan limit with future rows.
+        future_ids = range(100, 110)
+        future = [{**rows[-1], "trainingId": i, "startTime": "2026-09-01 00:00:00"} for i in future_ids]
+        detail = fx.DETAIL + "cttTrainingInfoDetail/"
+        routes = {("GET", SCORE): {"back": {"actionName": "Barbell Bent Over Row"}}}
+        weights = {1: 50, 89: 75, 90: 150, **dict.fromkeys(future_ids, 200)}
+        for tid, weight in weights.items():
+            routes["GET", f"{detail}{tid}"] = [
+                {**fx.CTT_5001[0], "finishedReps": [
+                    {"finishedCount": 10, "trainingInfoDetail": {"weights": [weight] * 10}},
+                ]},
+            ]
+
+        for overbroad in (False, True):
+            with self.subTest(overbroad=overbroad):
+                routes["GET", fx.HISTORY_PATH] = [*rows, *future] if overbroad else fx.history_route(rows)
+                app, fake = make_app(self, routes)
+                result = health.get_strength_assessment(app, compare_recent=True)
+                self.assertEqual(result["sessionsScanned"], 2)
+                self.assertEqual(result["regions"]["back"]["estimated1RM"], 100.0)
+                self.assertEqual([r.url.path for r in fake.requests],
+                                 [SCORE, fx.HISTORY_PATH, detail + "1", detail + "89"])
+                self.assertEqual(dict(fake.requests[1].url.params),
+                                 {"startDate": "2026-06-03", "endDate": "2026-08-31"})
+
     def test_ambiguous_names_have_no_estimate(self):
         routes = fx.standard_routes()
         routes["GET", SCORE] = {"back": {"score": 70, "actionName": "Row"}}
@@ -156,3 +187,35 @@ class TestStrengthAssessment(unittest.TestCase):
             with self.assertRaises(AuthExpired):
                 fn(app)
             self.assertEqual([r.method for r in fake.requests], ["GET"])
+
+
+class TestCoachingWindow(unittest.TestCase):
+    def test_one_day_includes_only_todays_sessions_and_health_imports(self):
+        today, yesterday = "2026-08-31", "2026-08-30"
+        routes = fx.standard_routes()
+        routes["GET", fx.HISTORY_PATH] = [
+            {**fx.HISTORY[0], "startTime": f"{yesterday} 10:00:00"},
+            {**fx.HISTORY[1], "startTime": f"{today} 10:00:00"},
+            {**fx.HISTORY[6], "startTime": f"{yesterday} 11:00:00"},
+            {**fx.HISTORY[6], "startTime": f"{today} 11:00:00"},
+        ]
+        detail = fx.DETAIL + "cttTrainingInfoDetail/"
+        for report in (coaching.get_strength_profile, coaching.get_athlete_snapshot, coaching.get_muscle_balance):
+            with self.subTest(report=report.__name__):
+                app, fake = make_app(self, routes)
+                result = report(app, days=1)
+                details = [r.url.path for r in fake.requests if r.url.path.startswith(detail)]
+                if report is coaching.get_strength_profile:
+                    self.assertEqual(result["sessionsScanned"], 1)
+                    self.assertEqual(result["movements"][0]["bestSet"]["date"], today)
+                    self.assertEqual(details, [detail + "5001"])
+                elif report is coaching.get_athlete_snapshot:
+                    self.assertEqual([r["trainingId"] for r in result["history"]], [5001])
+                    self.assertEqual([r["date"] for r in result["otherActivities"]], [today])
+                    self.assertEqual(details, [])
+                else:
+                    self.assertEqual(result["sessions"], 1)
+                    self.assertTrue(result["byMuscle"])
+                    self.assertEqual(details, [detail + "5001"])
+                (request,) = fake.calls("GET", fx.HISTORY_PATH)
+                self.assertEqual(dict(request.url.params), {"startDate": today, "endDate": today})

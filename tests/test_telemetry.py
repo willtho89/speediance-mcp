@@ -25,6 +25,41 @@ def session(test, *exercises):
                            ("GET", fx.DETAIL + "cttTrainingInfoDetail/5001"): list(exercises)})
 
 
+class TestCableReportGroupIds(unittest.TestCase):
+    def test_exact_group_ids_in_both_session_formats(self):
+        group_id = 9007199254740993
+        invalid_ids = (None, True, 0, -7, 15.0, "15.0", "15.5", "1e0", "invalid")
+        for raw_id in (str(group_id), group_id):
+            ids = (raw_id, *invalid_ids)
+            detail = lifted(leftWatts=[100], rightWatts=[80], leftRopeSpeeds=[1], rightRopeSpeeds=[1])
+            list_payload = [movement(detail, actionLibraryGroupId=gid) for gid in ids]
+            free_payload = fx.free_lift(900, 990, 45)
+            action = free_payload["actionList"][0]
+            action["setList"][0]["rawRepList"] = [
+                {"side": "left", "speedMps": 1, "powerWatt": 100, "weight": 15},
+                {"side": "right", "speedMps": 1, "powerWatt": 80, "weight": 15},
+            ]
+            free_payload["actionList"] = [{**action, "groupId": gid} for gid in ids]
+            for record, route, payload in ((fx.HISTORY[1], "cttTrainingInfoDetail", list_payload),
+                                           (fx.HISTORY[2], "freeTraining", free_payload)):
+                tid = record["trainingId"]
+                app, _ = make_app(self, {("GET", fx.HISTORY_PATH): [record],
+                                         ("GET", fx.DETAIL + f"{route}/{tid}"): payload})
+                reports = (
+                    (performance.get_rep_analysis, {"training_id": tid}, "exercises"),
+                    (performance.get_velocity_loss, {"training_id": tid}, "exercises"),
+                    (performance.get_strength_balance, {"days": 90}, "comparisons"),
+                )
+                for report, kwargs, key in reports:
+                    with self.subTest(raw_id=raw_id, route=route, report=report.__name__):
+                        get_ids = [row["groupId"] for row in report(app, group_id=group_id, **kwargs)[key]]
+                        self.assertEqual(get_ids, [group_id])
+                        for other in (9007199254740992, 1, 15, -7):
+                            self.assertEqual(report(app, group_id=other, **kwargs)[key], [])
+                        self.assertEqual([row["groupId"] for row in report(app, group_id=0, **kwargs)[key]],
+                                         [group_id, *([None] * len(invalid_ids))])
+
+
 class TestRepAnalysis(unittest.TestCase):
     def test_ragged_columns_preserve_indices_without_cross_cable_pairing(self):
         detail = lifted(leftWatts=[120, None, 90], leftRopeSpeeds="1,0.8,0.7", leftAmplitudes=[0.6, 0.55],

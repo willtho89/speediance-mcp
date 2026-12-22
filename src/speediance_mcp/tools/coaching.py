@@ -30,10 +30,12 @@ def _age(birthday: object, today: dt.date) -> int | None:
 
 
 def _window(app: App, days: int) -> tuple[list[JsonObject], list[JsonObject]]:
-    """(gym sessions, phone-health imports) in the last `days` days, newest first."""
+    """(gym sessions, phone-health imports) in `days` calendar days including today, newest first."""
     today = app.api.today()
-    start = (today - dt.timedelta(days=days)).isoformat()
-    rows = sorted(app.api.history(start, today.isoformat()), key=lambda r: str(r.get("startTime", "")), reverse=True)
+    start, end = (today - dt.timedelta(days=days - 1)).isoformat(), today.isoformat()
+    # History may contain dates outside the requested range; exclude them before callers cap scans.
+    in_window = (r for r in app.api.history(start, end) if start <= str(r.get("startTime", ""))[:10] <= end)
+    rows = sorted(in_window, key=lambda r: str(r.get("startTime", "")), reverse=True)
     return [r for r in rows if not is_health_import(r)], [r for r in rows if is_health_import(r)]
 
 

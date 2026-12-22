@@ -7,7 +7,7 @@ from itertools import zip_longest
 from typing import Literal, TypedDict
 
 from ..models import JsonObject
-from .parsing import kind_of, nonnegative, whole_number
+from .parsing import exercise_group_id, kind_of, nonnegative, whole_number
 
 type Side = Literal["left", "right"]
 
@@ -105,8 +105,7 @@ def rep_exercises(payload: object, group_id: int = 0) -> list[RepExercise]:
     actions = _objects(payload.get("actionList") if isinstance(payload, dict) else payload)
     result: list[RepExercise] = []
     for action in actions:
-        raw_id = action.get("groupId" if free else "actionLibraryGroupId")
-        gid = raw_id if type(raw_id) is int else whole_number(raw_id)
+        gid = exercise_group_id(action.get("groupId" if free else "actionLibraryGroupId"))
         if (group_id and gid != group_id) or kind_of(action) != "reps":
             continue
         sets = _sets(action, free)
