@@ -799,6 +799,35 @@ class TestJobs(unittest.TestCase):
                 followup.run(app, noon(today), settings, {}, lambda _: None)
                 self.assert_no_posts(fake)
 
+    def test_created_exercise_order_must_match_numerically_before_booking(self):
+        for order, verified in ((("2", "10"), True), ((2, "10"), True), (("10", "2"), False),
+                                (("2", "02"), False), ((None, "2"), False), (("bad", "2"), False)):
+            with self.subTest(order=order):
+                app, fake, settings, today, _, store = self.followup_fixture(derive=True)
+                store.rows[0]["actionNum"] = 2
+                actions = store.details["a" * 24]["actionLibraryList"]
+                actions[0]["sort"] = "2"
+                actions.insert(0, dict(actions[0], sort="10", actionLibraryId=4160))
+                settings.derive.expected = [(321, 2), (416, 2)]
+                settings.derive.desired = [(321, 3), (416, 2)]
+
+                def save(req, store=store, order=order):
+                    receipt = store.save(req)
+                    result = store.details[store.rows[-1]["code"]]["actionLibraryList"]
+                    for movement, index in zip(result, order, strict=True):
+                        movement["sort"] = index
+                    return receipt
+
+                fake.routes["POST", fx.SAVE_TEMPLATE_PATH] = save
+                state = {}
+                followup.run(app, noon(today), settings, state, lambda _: None)
+                self.assertEqual(len(store.posts), 1)
+                self.assertEqual(len(fake.calls("POST", fx.RESERVE_PATH)), int(verified))
+                if verified:
+                    self.assertIsNone(state["pending_write"])
+                else:
+                    self.assertEqual(state["pending_write"]["operation"], "create")
+
     def test_conflicting_creation_detail_holds_booking(self):
         for change in ({"name": "Changed"}, {"isDeprecated": True}):
             with self.subTest(change=change):

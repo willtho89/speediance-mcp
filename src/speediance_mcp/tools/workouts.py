@@ -107,19 +107,35 @@ def _active_detail(detail: JsonObject, row: TemplateRow) -> bool:
             and deprecated in (False, "0", "false"))
 
 
+def _ordered_actions(detail: JsonObject) -> list[JsonObject]:
+    """Use one unambiguous numeric order for reading, copying and verifying."""
+    actions = stored_actions(detail)
+    if len(actions) > 1:
+        positions = [str(a.get("sort")) for a in actions]
+        if any(not p.isascii() or not p.isdecimal() for p in positions):
+            raise ValueError("Invalid exercise order")
+        indices = list(map(int, positions))
+        if indices != sorted(set(indices)):
+            raise ValueError("Missing or ambiguous exercise order")
+    return [{**a, "sort": n} for n, a in enumerate(actions)]
+
+
 def _read_workout(app: App, row: TemplateRow, *, for_copy: bool = False) -> JsonObject:
     detail = app.api.template(row["code"])
     problems = _detail_identity_problems(detail, row, app.api.device_type, require_pair=app.coach)
     if problems or detail is None:
         raise ToolError(" ".join(problems))
     actions: list[JsonObject] = []
+    if app.coach or for_copy:
+        try:
+            actions = _ordered_actions(detail)
+        except ValueError as exc:
+            raise ToolError("Cannot establish the workout's exercise order.") from exc
+        detail = {**detail, "actionLibraryList": actions}
     if for_copy:
         if not _active_detail(detail, row):
             raise ToolError("The source template changed or is no longer active.")
-        actions = stored_actions(detail)
         _check_preserved_exercise_count(row, len(actions))
-        # Keep numeric sort order even when the API sends sort indices as strings.
-        detail = {**detail, "actionLibraryList": [{**a, "sort": n} for n, a in enumerate(actions)]}
     workout = read_template(detail)
     variants = _by_variant(app)
     for index, exercise in enumerate(workout["exercises"]):
@@ -380,6 +396,8 @@ def _verified(app: App, body: JsonObject, row: TemplateRow) -> JsonObject:
     identities_match = not mismatches
     if identities_match:
         try:
+            if app.coach and stored is not None:
+                stored = {**stored, "actionLibraryList": _ordered_actions(stored)}
             mismatches.extend(verify(body, stored))
         except (AttributeError, TypeError, ValueError):
             mismatches.append("Speediance returned a malformed template prescription after saving.")
@@ -491,7 +509,7 @@ def update_workout(
     if problems or detail is None:
         raise ToolError(f"{' '.join(problems)} {REFRESH_TEMPLATES}")
     try:
-        unused = stored_actions(detail)
+        unused = _ordered_actions(detail) if app.coach else stored_actions(detail)
     except ValueError as exc:
         raise ToolError(f"Can't safely update template {template_id!r}: {exc}.") from None
     if exercises is None:
