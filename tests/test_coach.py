@@ -520,6 +520,28 @@ class TestJobs(unittest.TestCase):
                     else:
                         self.assert_no_posts(fake)
 
+    def test_calendar_end_without_start_must_allow_a_start_on_the_listed_local_day(self):
+        from speediance_mcp.coach import jobs
+
+        for zone, end, expected in (("UTC", "2026-08-31T23:00Z", "unknown"),
+                                    ("UTC", "2026-09-01T00:05Z", "unknown"),
+                                    ("Europe/Berlin", "2026-08-31T23:00Z", "yes"),
+                                    ("UTC", "2026-09-02T00:15Z", "yes")):
+            with self.subTest(zone=zone, end=end):
+                app, fake = setup(self)
+                settings = self.settings(app.home)
+                app.coach_timezone = settings.timezone = zone
+                raw = {"trainingId": 5010, "isFinish": 1, "endTime": end, "trainingTime": 1800}
+                fake.routes["GET", MONTH_PATH] = [{"date": DATE, "trainingPlanList": [raw]}]
+                fake.routes["GET", fx.HISTORY_PATH] = []
+                with patch("speediance_mcp.coach.jobs.datetime") as clock, patch(
+                    "speediance_mcp.coach.tools.datetime", clock
+                ):
+                    clock.now.return_value = datetime.fromisoformat("2026-09-02T12:00Z")
+                    self.assertEqual(jobs.run(app, settings, "status", DATE), expected)
+                    self.assertEqual(bool(tools.get_calendar(app, DATE[:7])["days"]), expected == "yes")
+                self.assert_no_posts(fake)
+
     def test_partial_session_evidence_must_form_one_consistent_interval(self):
         from speediance_mcp.coach import jobs
 

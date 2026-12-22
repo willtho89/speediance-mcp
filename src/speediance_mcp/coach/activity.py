@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from datetime import UTC, date, datetime, timedelta, tzinfo
+from datetime import UTC, date, datetime, time, timedelta, tzinfo
 
 from ..models import JsonObject
 from ..speediance.api import SpeedianceAPI
@@ -83,6 +83,12 @@ def completed(
             start, end = session_times(row, zone, now)
             if day > now.date() or (start and start.date() != day) or ident in rejected:
                 raise ValueError
+            if not start and end:
+                # The calendar day is the start day. Overnight sessions may end later.
+                earliest = datetime.combine(day, time.min, zone).astimezone(UTC)
+                duration = timedelta(seconds=positive_id(row.get("trainingTime")) or 0)
+                if end.date() < day or end.astimezone(UTC) - duration < earliest:
+                    raise ValueError
             if ident in sessions:
                 previous_day, other = sessions[ident]
                 other_start, other_end = session_times(other, zone, now)
