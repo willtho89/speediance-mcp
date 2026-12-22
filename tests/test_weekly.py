@@ -24,21 +24,49 @@ class TestWeeklySummary(unittest.TestCase):
             {"startTime": "2026-08-16", "trainingId": 6},
             {"startTime": "2026-09-01", "trainingId": 7},
             {"startTime": "invalid", "trainingId": 8},
+            {"startTime": 20260831, "trainingId": 9},
         ]
         app, fake = make_app(self, {("GET", fx.HISTORY_PATH): rows})
         result = sessions.get_weekly_training_summary(app, weeks=3)
         self.assertEqual(len(fake.requests), 1)
-        request, = fake.calls("GET", fx.HISTORY_PATH)
+        (request,) = fake.calls("GET", fx.HISTORY_PATH)
         self.assertEqual(dict(request.url.params), {"startDate": "2026-08-17", "endDate": "2026-08-31"})
         self.assertEqual(result["displayUnit"], "lb")
-        self.assertEqual(result["weeks"], [
-            {"start": "2026-08-17", "end": "2026-08-23", "sessions": 0, "trainingDays": 0,
-             "trainingMinutes": 0, "volume": 0, "manualSessions": 0, "phoneActivities": 0},
-            {"start": "2026-08-24", "end": "2026-08-30", "sessions": 3, "trainingDays": 2,
-             "trainingMinutes": 4, "volume": 25.5, "manualSessions": 1, "phoneActivities": 2},
-            {"start": "2026-08-31", "end": "2026-08-31", "sessions": 1, "trainingDays": 1,
-             "trainingMinutes": 2, "volume": 0, "manualSessions": 0, "phoneActivities": 0},
-        ])
+        self.assertEqual(
+            result["weeks"],
+            [
+                {
+                    "start": "2026-08-17",
+                    "end": "2026-08-23",
+                    "sessions": 0,
+                    "trainingDays": 0,
+                    "trainingMinutes": 0,
+                    "volume": 0,
+                    "manualSessions": 0,
+                    "phoneActivities": 0,
+                },
+                {
+                    "start": "2026-08-24",
+                    "end": "2026-08-30",
+                    "sessions": 3,
+                    "trainingDays": 2,
+                    "trainingMinutes": 4,
+                    "volume": 25.5,
+                    "manualSessions": 1,
+                    "phoneActivities": 2,
+                },
+                {
+                    "start": "2026-08-31",
+                    "end": "2026-08-31",
+                    "sessions": 1,
+                    "trainingDays": 1,
+                    "trainingMinutes": 2,
+                    "volume": 0,
+                    "manualSessions": 0,
+                    "phoneActivities": 0,
+                },
+            ],
+        )
 
     def test_invalid_span_does_not_contact_speediance(self):
         app, fake = make_app(self)

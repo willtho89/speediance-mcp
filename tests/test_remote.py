@@ -98,6 +98,8 @@ class TestRemote(RemoteBase):
         self.assertIn("S256", meta["code_challenge_methods_supported"])
         resource = self.http.get("/.well-known/oauth-protected-resource/mcp").json()
         self.assertEqual(resource["resource"], PUBLIC + "/mcp")
+        self.assertEqual(resource["authorization_servers"], [PUBLIC])
+        self.assertEqual(meta["issuer"], PUBLIC)
 
     def test_mcp_requires_a_token(self):
         resp = self.http.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},

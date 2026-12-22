@@ -10,6 +10,11 @@ ITEMS = [library.summarize_exercise(raw, NAMES) for raw in fx.LIBRARY]
 
 
 class TestLibrary(unittest.TestCase):
+    def test_summary_and_search_keep_partial_library_rows(self):
+        item = library.summarize_exercise({"title": "Partial row"})
+        self.assertIsNone(item["groupId"])
+        self.assertEqual(library.filter_exercises([item])[0]["name"], "Partial row")
+
     def test_summarize(self):
         pulldown = next(i for i in ITEMS if i["groupId"] == 416)
         self.assertEqual(pulldown["name"], "Seated Barbell Lat Pulldown")

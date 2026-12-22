@@ -43,6 +43,15 @@ class TestServer(unittest.TestCase):
         schema = detail.input_schema if hasattr(detail, "input_schema") else detail.inputSchema
         self.assertEqual(set(schema["properties"]), {"training_id", "type"})
 
+    def test_typing_preserves_the_original_tools_wire_format(self):
+        app, _ = make_app(self)
+        tools = asyncio.run(build_server(app).list_tools())
+        structured = {tool.name for tool in tools if tool.output_schema is not None}
+        self.assertEqual(structured, {"get_weekly_training_summary"})
+        for tool in tools:
+            with self.subTest(tool=tool.name):
+                self.assertNotIn("app", tool.input_schema["properties"])
+
     def test_instructions_cover_the_curated_facts(self):
         from speediance_mcp.server import INSTRUCTIONS
         for phrase in ("constraints.hard", "before building any workout", "conflicts", "out loud",
@@ -248,7 +257,7 @@ class TestCLI(unittest.TestCase):
         # X-Forwarded-For from arbitrary network peers, or a remote attacker could forge either
         # header and dodge the lockout.
         save_credentials(CREDS, self.home)
-        with mock.patch("uvicorn.run") as run:
+        with mock.patch("speediance_mcp.remote.build_remote_app"), mock.patch("uvicorn.run") as run:
             code, _, _ = self.run_cli("serve", "--http", "--public-url", "https://mcp.example.com")
         self.assertEqual(code, 0)
         run.assert_called_once()

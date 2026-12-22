@@ -8,7 +8,7 @@ from pathlib import Path
 
 from speediance_mcp.speediance import routes
 from speediance_mcp.speediance.api import SessionNotFound, SpeedianceAPI
-from speediance_mcp.speediance.client import SpeedianceClient
+from speediance_mcp.speediance.client import SpeedianceClient, SpeedianceError
 from tests import fixtures as fx
 from tests.helpers import CREDS, FakeSpeediance, api_error
 
@@ -72,6 +72,23 @@ class TestAPI(unittest.TestCase):
                 self.assertEqual(len(library), 7)
                 self.assertEqual(json.loads(cache.read_text(encoding="utf-8"))["items"], library)
         self.assertEqual(len(fake.calls("GET", "/api/app/actionLibraryTab/list")), 3)
+
+    def test_unexpected_report_shapes_cannot_look_like_a_rest_week(self):
+        for path, invalid, fetch in (
+            (fx.HISTORY_PATH, {"error": "no data"}, "history"),
+            ("/api/mobile/v2/report/userTrainingDataStat", [1], "range_stats"),
+        ):
+            with self.subTest(fetch=fetch):
+                api, _, _ = self.make({("GET", path): invalid})
+                with self.assertRaises(SpeedianceError):
+                    getattr(api, fetch)("2026-08-01", "2026-08-07")
+
+    def test_exercise_stats_stop_when_a_full_page_has_no_usable_rows(self):
+        pages = iter([[None] * 50, []])
+        api, fake, _ = self.make({("GET", fx.STATS_PATH): lambda request: next(pages)})
+        with self.assertRaises(SpeedianceError):
+            api.exercise_stats(321)
+        self.assertEqual(len(fake.requests), 1)
 
     def test_history_passes_dates(self):
         api, fake, _ = self.make()
