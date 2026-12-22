@@ -112,12 +112,36 @@ def _tz_headers() -> dict[str, str]:
     return {"Timezone": tz_name, "Utc_offset": f"{sign}{minutes // 60:02d}{minutes % 60:02d}"}
 
 
-def _check_complete_list(resp: httpx2.Response, body: Any, data: Any) -> None:
-    # Check before unwrapping `data`: a list (including []) is not proof of completeness.
-    if (resp.status_code == 206 or "Content-Range" in resp.headers or any(
+def _is_partial_response(resp: httpx2.Response) -> bool:
+    return resp.status_code == 206 or "Content-Range" in resp.headers or any(
         {"next", "prev", "previous"}.intersection(link.get("rel", "").lower().split())
         for link in resp.links.values()
-    )):
+    )
+
+
+def _has_partial_marker(metadata: dict) -> bool:
+    return any(
+        metadata.get(key) for key in ("partial", "isPartial", "hasMore", "hasNext", "nextPage", "nextCursor")
+    )
+
+
+def _check_complete_detail(resp: httpx2.Response, body: Any, data: Any) -> None:
+    if _is_partial_response(resp):
+        raise SpeedianceError("Speediance returned a partial template detail.")
+    for obj in (body, data):
+        if not isinstance(obj, dict):
+            continue
+        for metadata in (obj, obj.get("pagination")):
+            if not isinstance(metadata, dict):
+                continue
+            if (_has_partial_marker(metadata) or metadata.get("complete") is False
+                    or metadata.get("isComplete") is False):
+                raise SpeedianceError("Speediance returned a partial template detail.")
+
+
+def _check_complete_list(resp: httpx2.Response, body: Any, data: Any) -> None:
+    # Check before unwrapping `data`: a list (including []) is not proof of completeness.
+    if _is_partial_response(resp):
         raise SpeedianceError("Speediance returned a partial list.")
     if not isinstance(data, list):
         return  # The endpoint checks the expected response shape.
@@ -126,11 +150,23 @@ def _check_complete_list(resp: httpx2.Response, body: Any, data: Any) -> None:
         raise SpeedianceError("Speediance list length disagrees with the reported total.")
     if not isinstance(body, dict):
         return
+    total_pages = None
     for metadata in (body, body.get("pagination")):
         if not isinstance(metadata, dict):
             continue
-        if any(metadata.get(key) for key in ("partial", "isPartial", "hasMore", "hasNext", "nextPage", "nextCursor")):
+        if _has_partial_marker(metadata):
             raise SpeedianceError("Speediance returned a partial list.")
+        # A later page is incomplete even if it's the last one. Neither metadata source
+        # may override a partial or contradictory report from the other.
+        if str(metadata.get("pageNo", 1)) != "1":
+            raise SpeedianceError("Speediance returned a partial list.")
+        if "totalPages" in metadata:
+            pages = str(metadata["totalPages"])
+            if pages not in (("1",) if count else ("0", "1")):
+                raise SpeedianceError("Speediance returned a partial list.")
+            if total_pages is not None and pages != total_pages:
+                raise SpeedianceError("Speediance returned conflicting list page counts.")
+            total_pages = pages
         for key in ("total", "totalCount"):
             if key in metadata:
                 total = metadata[key]
@@ -221,7 +257,8 @@ class SpeedianceClient:
     def request(self, method: str, path: str, *, params=None, json=None, auth: bool = True,
                 _retry: bool = True, _login_as: str | None = None, language: str | None = None,
                 allow_password_relogin: bool = True, require_success_status: bool = False,
-                require_write_ack: bool = False, require_complete_list: bool = False) -> Any:
+                require_write_ack: bool = False, require_complete_list: bool = False,
+                require_complete_detail: bool = False) -> Any:
         if auth and not self.creds:
             raise AuthExpired("Not logged in to Speediance.")
         self._throttle()
@@ -257,7 +294,8 @@ class SpeedianceClient:
                 return self.request(method, path, params=params, json=json, auth=auth, _retry=False,
                                     allow_password_relogin=allow_password_relogin, language=language,
                                     require_success_status=require_success_status, require_write_ack=require_write_ack,
-                                    require_complete_list=require_complete_list)
+                                    require_complete_list=require_complete_list,
+                                    require_complete_detail=require_complete_detail)
             raise AuthExpired(message or "Speediance login expired.")
         if code == DISPLACED_CODE and auth:
             client_type = creds.client_type if creds else DEFAULT_CLIENT_TYPE
@@ -266,7 +304,8 @@ class SpeedianceClient:
                 return self.request(method, path, params=params, json=json, auth=auth, _retry=False,
                                     allow_password_relogin=allow_password_relogin, language=language,
                                     require_success_status=require_success_status, require_write_ack=require_write_ack,
-                                    require_complete_list=require_complete_list)
+                                    require_complete_list=require_complete_list,
+                                    require_complete_detail=require_complete_detail)
             raise AuthExpired(f"Speediance was signed in elsewhere with the same client type ({client_type}), "
                               "which ended this session.")
         if code not in (None, 0):
@@ -283,6 +322,8 @@ class SpeedianceClient:
         data = body.get("data") if is_dict else body
         if require_complete_list:
             _check_complete_list(resp, body, data)
+        if require_complete_detail:
+            _check_complete_detail(resp, body, data)
         return data
 
     def get(self, path: str, params=None, *, language: str | None = None) -> Any:

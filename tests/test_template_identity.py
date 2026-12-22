@@ -9,7 +9,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from speediance_mcp.config import save_credentials
 from speediance_mcp.server import build_server
-from speediance_mcp.speediance.client import AuthExpired
+from speediance_mcp.speediance.client import AuthExpired, SpeedianceError
 from speediance_mcp.tools import calendar, workouts
 from tests import fixtures as fx
 from tests.helpers import CREDS, api_error, make_app
@@ -153,6 +153,69 @@ class TestTemplateIdentity(unittest.TestCase):
 
 
 class TestUpdateIdentity(unittest.TestCase):
+    def test_get_rejects_a_detail_marked_partial_in_the_payload(self):
+        code = fx.TEMPLATES[0]["code"]
+        for marker in ({"isPartial": True}, {"isComplete": False}):
+            with self.subTest(marker=marker):
+                routes = fx.standard_routes()
+                routes[("GET", fx.TEMPLATE_DETAIL_PATH)] = {**fx.TEMPLATE_9001, **marker}
+                app, _ = make_app(self, routes)
+                with self.assertRaisesRegex(SpeedianceError, "partial template detail"):
+                    workouts.get_workout(app, code)
+
+    @staticmethod
+    def partial_details():
+        return (
+            (206, {}, {}),
+            (200, {"Content-Range": "items 0-0/2"}, {}),
+            (200, {}, {"partial": True}),
+            (200, {}, {"pagination": {"isPartial": True}}),
+        )
+
+    def test_partial_detail_cannot_drop_an_exercise_when_renaming(self):
+        for status, headers, metadata in self.partial_details():
+            with self.subTest(status=status, headers=headers, metadata=metadata):
+                store = TemplateStore()
+                row = store.rows[0]
+                row.pop("actionNum")
+                detail = store.details[row["code"]]
+                first, = detail["actionLibraryList"]
+                detail["actionLibraryList"].append({**first, "sort": 2})
+                routes = store.routes()
+                routes[("GET", fx.TEMPLATE_DETAIL_PATH)] = httpx2.Response(status, headers=headers, json={
+                    "code": 0, "data": {**detail, "actionLibraryList": [first]}, **metadata,
+                })
+                app, fake = make_app(self, routes)
+                try:
+                    with self.assertRaisesRegex(ToolError, "workout template detail"):
+                        workouts.update_workout(app, row["code"], name="Edited")
+                finally:
+                    self.assertEqual(fake.calls("POST", fx.SAVE_TEMPLATE_PATH), [])
+                self.assertEqual(len(store.details[row["code"]]["actionLibraryList"]), 2)
+
+    def test_partial_detail_readback_does_not_verify_a_rename(self):
+        for status, headers, metadata in self.partial_details():
+            with self.subTest(status=status, headers=headers, metadata=metadata):
+                store = TemplateStore()
+                row = store.rows[0]
+                routes = store.routes()
+                key = ("GET", fx.TEMPLATE_DETAIL_PATH)
+                original = routes[key]
+
+                def detail(request):
+                    body = original(request)
+                    if not store.posts:
+                        return body
+                    return httpx2.Response(status, headers=headers, json={"code": 0, "data": body, **metadata})
+
+                routes[key] = detail
+                app, fake = make_app(self, routes)
+                result = workouts.update_workout(app, row["code"], name="Edited")
+                self.assertFalse(result["verified"])
+                self.assertIn("before retrying", result["warning"])
+                self.assertEqual(len(fake.calls("POST", fx.SAVE_TEMPLATE_PATH)), 1)
+                self.assertEqual(len(fake.calls(*key)), 2)
+
     def test_update_does_not_verify_a_conflicting_receipt(self):
         code = fx.TEMPLATES[0]["code"]
         for receipt in ({"deviceType": 2}, {"code": "different"}, {"id": 7}):
@@ -379,6 +442,29 @@ class TestDeleteIdentity(unittest.TestCase):
         self.assertEqual(len(fake.calls("DELETE", fx.DELETE_TEMPLATE_PATH)), 1)
         self.assertEqual(len(fake.calls("GET", fx.TEMPLATES_PATH)), 2)
 
+    def test_paginated_template_list_cannot_authorize_deletion(self):
+        row = {"id": 7, "code": "42"}  # A missing row could have numeric ID 42.
+        for metadata in (
+            {"pageNo": 1, "totalPages": 2},
+            {"pagination": {"pageNo": 1, "totalPages": 2}},
+            {"pagination": {"pageNo": "2", "totalPages": "2", "hasMore": False}},
+            {"pageNo": 2, "totalPages": 1},
+            {"pagination": {"pageNo": 2}},
+            {"totalPages": 0},
+            {"totalPages": 1, "pagination": {"totalPages": 2}},
+            {"totalPages": 2, "pagination": {"totalPages": 1}},
+        ):
+            with self.subTest(metadata=metadata):
+                partial = httpx2.Response(200, json={"code": 0, "data": [row], **metadata})
+                snapshots = iter([partial, []])
+                app, fake = make_app(self, {("GET", fx.TEMPLATES_PATH): lambda _: next(snapshots),
+                                            ("DELETE", fx.DELETE_TEMPLATE_PATH): True})
+                try:
+                    with self.assertRaisesRegex(ToolError, "workout template list"):
+                        workouts.delete_workout(app, 42)
+                finally:
+                    self.assertEqual([r.method for r in fake.requests], ["GET"])
+
     def test_explicit_partial_metadata_cannot_confirm_deletion(self):
         row = {"id": 7, "code": "target"}
         for headers, metadata in (
@@ -389,6 +475,9 @@ class TestDeleteIdentity(unittest.TestCase):
             ({}, {"total": 1}),
             ({}, {"pagination": {"totalCount": 1}}),
             ({}, {"pagination": {"nextPage": 2}}),
+            ({}, {"pageNo": 1, "totalPages": 2}),
+            ({}, {"pagination": {"pageNo": 2, "totalPages": 2, "hasNext": False}}),
+            ({}, {"totalPages": 0, "pagination": {"totalPages": 1}}),
         ):
             with self.subTest(headers=headers, metadata=metadata):
                 partial = httpx2.Response(200, headers=headers, json={"code": 0, "data": [], **metadata})
@@ -403,9 +492,13 @@ class TestDeleteIdentity(unittest.TestCase):
         row = {"id": 7, "code": "target"}
         snapshots = iter([
             httpx2.Response(200, headers={"X-Total-Count": "1"}, json={
-                "code": 0, "data": [row], "pagination": {"totalCount": 1, "nextPage": None},
+                "code": 0, "data": [row], "pagination": {"totalCount": 1, "nextPage": None,
+                                                          "pageNo": "1", "totalPages": "1"},
             }),
-            httpx2.Response(200, json={"code": 0, "data": [], "total": 0, "partial": False, "hasMore": False}),
+            httpx2.Response(200, json={
+                "code": 0, "data": [], "total": 0, "partial": False, "hasMore": False,
+                "pageNo": 1, "totalPages": 0,
+            }),
         ])
         app, fake = make_app(self, {("GET", fx.TEMPLATES_PATH): lambda _: next(snapshots),
                                     ("DELETE", fx.DELETE_TEMPLATE_PATH): True})

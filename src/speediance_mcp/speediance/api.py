@@ -208,7 +208,7 @@ class SpeedianceAPI:
 
     def template(self, code: str, *, require_success_status: bool = False) -> dict | None:
         return self.client.request("GET", "/api/app/v3/customTrainingTemplate/detailByCode", params={"code": code},
-                                   require_success_status=require_success_status)
+                                   require_success_status=require_success_status, require_complete_detail=True)
 
     def _template_write(self, method: str, path: str, *, params=None, json=None) -> Any:
         # A fresh authentication token does not make re-sending a possibly applied write safe.
