@@ -16,3 +16,5 @@ library-*.json
 *.log
 .env
 .superpowers/
+.mypy_cache/
+.ruff_cache/

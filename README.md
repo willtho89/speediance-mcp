@@ -32,6 +32,11 @@ Once it's connected you just talk to Claude. Things that work today:
 > *"Compare Monday to the last time I did that workout."* — per-movement deltas in top weight, reps
 > and volume.
 
+> *"How consistent was I over the last eight weeks?"* Each week starts on Monday. Empty
+> weeks are included and the current week ends today. Manual Speediance sessions count
+> toward the totals and have their own count. Phone imports are counted separately.
+> Local off-machine logs stay outside this history view.
+
 **Plan the next one**
 
 > *"Build me a 40-minute upper session with the barbell, and skip anything that hits my left shoulder."*
@@ -403,6 +408,7 @@ data dir; `create_workout` and `update_workout` flag any avoided exercise they w
 | `get_session_detail` | Logged sets, reps, weights, rowing and cardio; Speediance's saved PB flags where available |
 | `get_heart_rate` | A watch-paired session's heart-rate curve and summary |
 | `get_training_stats` | Totals between two dates |
+| `get_weekly_training_summary` | Compare 1 to 52 weeks (default 4) by training days, sessions, minutes and volume |
 | `get_athlete_snapshot` | Profile, coaching memory and recent sessions in one call |
 | `get_recovery` | Opt-in readiness, sleep, wellness baselines and muscle fatigue |
 | `get_readiness_trend` | Opt-in readiness and sleep trend (up to 14 days) |
@@ -595,9 +601,18 @@ Upstream API requests go directly to Speediance and are paced at one per second.
 
 ```
 python3 -m venv .venv
-.venv/bin/pip install -e .
+.venv/bin/python -m pip install --upgrade pip
+.venv/bin/python -m pip install --group dev -e .
+.venv/bin/python -m mypy
+.venv/bin/python -m ruff check .
 .venv/bin/python -m unittest discover -s tests -t . -v
 ```
+
+The package ships inline types and a `py.typed` marker. Strict mypy checks the full
+package and the consumer examples in `tests/type_contracts.py`. Use `TypedDict` for
+normalized records and keep open-ended upstream data at the API boundary. When adding
+annotations to a tool, check its public MCP schema as well. The original tools return
+JSON text and the weekly summary also publishes structured output.
 
 Tests are offline and use synthetic data only. Release CI tests CPython 3.13, 3.14 and 3.15 on Linux and Windows,
 checks the wheel and sdist, and builds and smokes native AMD64 and ARM64 containers. A separate

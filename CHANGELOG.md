@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Added `get_weekly_training_summary` for comparing training days, minutes and volume over up to 52 weeks.
+- The package now ships Python type information. CI checks the source with strict mypy and runs Ruff.
+- Invalid report responses and unusable exercise statistics pages now raise errors. The exercise
+  library refreshes malformed cache entries.
+
 - New builds require Python 3.13 or newer; Python 3.10–3.12 are no longer supported.
   CI tests the three latest stable CPython series: 3.13, 3.14 and 3.15.
 

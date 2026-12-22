@@ -13,7 +13,7 @@ class TestMemory(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name) / "m.db"
-        self.clock = {"now": dt.datetime(2026, 9, 1, 12, 0, tzinfo=dt.timezone.utc)}
+        self.clock = {"now": dt.datetime(2026, 9, 1, 12, 0, tzinfo=dt.UTC)}
         self.mem = Memory(self.path, now=lambda: self.clock["now"])
         self.addCleanup(self.mem.close)
 

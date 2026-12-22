@@ -19,7 +19,7 @@ class CuratedBase(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
         self.path = self.dir / "m.db"
-        self.clock = {"now": dt.datetime(2026, 9, 28, 12, 0, tzinfo=dt.timezone.utc)}
+        self.clock = {"now": dt.datetime(2026, 9, 28, 12, 0, tzinfo=dt.UTC)}
         self.mem = self.open(self.path)
 
     def open(self, path: Path) -> Memory:

@@ -110,7 +110,12 @@ class TestWorkoutTools(unittest.TestCase):
                 routes = store.routes()
                 path = ("GET", fx.TEMPLATE_DETAIL_PATH)
                 original = routes[path]
-                routes[path] = lambda r: ({**original(r), **overrides} if store.posts else original(r))
+
+                def detail(request, original=original, overrides=overrides, store=store):
+                    row = original(request)
+                    return {**row, **overrides} if store.posts else row
+
+                routes[path] = detail
                 app, _ = make_app(self, routes)
                 result = workouts.update_workout(app, "a" * 24, name="Renamed")
                 self.assertFalse(result["verified"])
