@@ -405,6 +405,39 @@ class TestUpdateIdentity(unittest.TestCase):
                     workouts.update_workout(app, "9001", name="Edited")
                 self.assertEqual(fake.calls("POST", fx.SAVE_TEMPLATE_PATH), [])
 
+    def test_exercise_update_rejects_an_unusable_name_in_either_snapshot(self):
+        for fields in ({}, {"name": None}, {"name": 42}, {"name": ""}, {"name": " \t"}):
+            for invalid_first in (True, False):
+                with self.subTest(fields=fields, invalid_first=invalid_first):
+                    store = TemplateStore()
+                    row = store.rows[0]
+                    nameless = {k: v for k, v in row.items() if k != "name"}
+                    invalid = {**nameless, **fields}
+                    first, latest = (invalid, row) if invalid_first else (row, invalid)
+                    routes = store.routes()
+                    routes[("GET", fx.TEMPLATES_PATH)] = responses([[first], [latest], [row]])
+                    app, fake = make_app(self, routes)
+                    try:
+                        with self.assertRaisesRegex(ToolError, "name"):
+                            workouts.update_workout(app, row["code"], exercises=PUSH[:1])
+                    finally:
+                        self.assertEqual(fake.calls("POST", fx.SAVE_TEMPLATE_PATH), [])
+
+    def test_exercise_update_rejects_a_changed_name_for_the_same_template(self):
+        for latest_name in ("Edited elsewhere", f"{fx.TEMPLATES[0]['name']} "):
+            with self.subTest(latest_name=latest_name):
+                store = TemplateStore()
+                row = store.rows[0]
+                routes = store.routes()
+                routes[("GET", fx.TEMPLATES_PATH)] = responses([[row], [{**row, "name": latest_name}], [row]])
+                app, fake = make_app(self, routes)
+                try:
+                    with self.assertRaisesRegex(ToolError, "name.*changed"):
+                        workouts.update_workout(app, row["code"], exercises=PUSH[:1])
+                finally:
+                    self.assertEqual(fake.calls("POST", fx.SAVE_TEMPLATE_PATH), [])
+                self.assertEqual(len(fake.calls("GET", fx.TEMPLATES_PATH)), 2)
+
     def test_prewrite_refresh_checks_exercise_count_when_preserving_stored_exercises(self):
         for latest_count, exercises, blocked in ((2, None, True), ("1", None, False), (2, PUSH[:2], False)):
             with self.subTest(latest_count=latest_count, replacement=exercises is not None):

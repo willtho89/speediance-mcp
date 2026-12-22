@@ -469,16 +469,39 @@ class TestWorkoutTools(unittest.TestCase):
         self.assertEqual(body["actionLibraryList"][0]["sportMode"], "3,3")
         self.assertEqual(body["actionLibraryList"][0]["selectCompletionMethod"], "4,4")
 
-    def test_update_exercises_only_ignores_long_existing_name(self):
+    def test_update_exercises_only_preserves_long_existing_name_verbatim(self):
         store = TemplateStore()
-        long_name = "x" * 90  # longer than MAX_NAME=60, as the app itself might allow
+        long_name = f"  {'x' * 90}  "  # existing names are neither trimmed nor limited to MAX_NAME
         for row in store.rows:
             if row["code"] == "a" * 24:
                 row["name"] = long_name
         store.details["a" * 24]["name"] = long_name
-        app, _ = make_app(self, store.routes())
+        app, fake = make_app(self, store.routes())
         got = workouts.update_workout(app, "a" * 24, exercises=PUSH[:1])
-        self.assertEqual(store.posts[0]["name"], long_name)
+        post, = store.posts
+        self.assertEqual(post["name"], long_name)
+        self.assertEqual(len(fake.calls("POST", fx.SAVE_TEMPLATE_PATH)), 1)
+        self.assertTrue(got["verified"])
+
+    def test_explicit_rename_does_not_depend_on_list_names(self):
+        store = TemplateStore()
+        row = store.rows[0]
+        row.pop("name")
+        routes = store.routes()
+        original = routes[("GET", fx.TEMPLATES_PATH)]
+
+        def list_with_changed_name(request):
+            rows = copy.deepcopy(original(request))
+            if not store.posts:
+                row["name"] = "Edited elsewhere"
+            return rows
+
+        routes[("GET", fx.TEMPLATES_PATH)] = list_with_changed_name
+        app, fake = make_app(self, routes)
+        got = workouts.update_workout(app, row["code"], name="  Requested name  ")
+        post, = store.posts
+        self.assertEqual(post["name"], "Requested name")
+        self.assertEqual(len(fake.calls("POST", fx.SAVE_TEMPLATE_PATH)), 1)
         self.assertTrue(got["verified"])
 
     def test_rest_seconds_zero_is_honoured(self):

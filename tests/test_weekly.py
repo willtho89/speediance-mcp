@@ -69,6 +69,47 @@ class TestWeeklySummary(unittest.TestCase):
             ],
         )
 
+    def test_normalizes_weekly_metrics_before_rounding_the_totals(self):
+        rows = [
+            {"startTime": "2026-08-31", "trainingId": 1, "trainingTime": " 3.04e1 ", "totalCapacity": "6.253"},
+            {"startTime": "2026-08-31", "trainingId": 2, "trainingTime": 30.4, "totalCapacity": 6.253},
+            {"startTime": "2026-08-31", "trainingId": 3, "trainingTime": None, "totalCapacity": None},
+            {"startTime": "2026-08-31", "trainingId": 4},
+        ]
+        app, _ = make_app(self, {("GET", fx.HISTORY_PATH): rows})
+        (week,) = sessions.get_weekly_training_summary(app, weeks=1)["weeks"]
+        self.assertEqual((week["sessions"], week["trainingMinutes"], week["volume"]), (4, 1, 12.51))
+
+    def test_rejects_invalid_weekly_metrics_in_counted_sessions(self):
+        invalid = (True, False, -1, "-0.1", "-1e-9999", "", "bad", [], {}, "NaN", "inf", "-inf", "1e9999", 10**400)
+        for field in ("trainingTime", "totalCapacity"):
+            for value in invalid:
+                with self.subTest(field=field, value=value):
+                    rows = [{"startTime": "2026-08-31", "trainingId": 1, field: value}]
+                    app, _ = make_app(self, {("GET", fx.HISTORY_PATH): rows})
+                    with self.assertRaisesRegex(ToolError, field):
+                        sessions.get_weekly_training_summary(app, weeks=1)
+
+    def test_rejects_weekly_sum_overflow_for_either_metric(self):
+        for field in ("trainingTime", "totalCapacity"):
+            with self.subTest(field=field):
+                rows = [{"startTime": "2026-08-31", "trainingId": i, field: 1e308} for i in (1, 2)]
+                app, _ = make_app(self, {("GET", fx.HISTORY_PATH): rows})
+                with self.assertRaisesRegex(ToolError, field):
+                    sessions.get_weekly_training_summary(app, weeks=1)
+
+    def test_invalid_metrics_on_phone_imports_do_not_affect_weekly_totals(self):
+        rows = [
+            {"startTime": "2026-08-31", "trainingId": 1, "trainingTime": 90, "totalCapacity": 3},
+            {"startTime": "2026-08-31", "trainingId": 2, "belongUserHealth": 1,
+             "trainingTime": True, "totalCapacity": "NaN"},
+            {"startTime": "2026-08-31", "trainingTime": "bad", "totalCapacity": -3},
+        ]
+        app, _ = make_app(self, {("GET", fx.HISTORY_PATH): rows})
+        (week,) = sessions.get_weekly_training_summary(app, weeks=1)["weeks"]
+        self.assertEqual((week["sessions"], week["phoneActivities"], week["trainingMinutes"], week["volume"]),
+                         (1, 2, 2, 3))
+
     def test_nonempty_unusable_history_is_an_error_not_an_empty_week(self):
         invalid_dates = [{"startTime": "not a date"}, {"startTime": 20260831}, {"startTime": "2026-02-30"}]
         for rows in ([None], invalid_dates, [None, *invalid_dates]):

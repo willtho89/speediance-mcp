@@ -433,9 +433,13 @@ def update_workout(
         _check_preserved_exercise_count(row, len(unused))
     specs = _specs_from_stored(app, unused) if exercises is None else _resolve_specs(app, exercises, unused)
     avoided = _avoided_flags(app, specs)
-    # Only a newly-supplied name is cleaned/validated; an unchanged existing name (possibly
-    # longer than MAX_NAME, e.g. from the app) must not block an exercises-only update.
-    new_name = _clean_name(name) if name is not None else str(row.get("name") or "")
+    if name is None:
+        # Preserve the stored string verbatim, even when it exceeds MAX_NAME.
+        new_name = row["name"]
+        if new_name is None or not new_name.strip():
+            raise ToolError(f"The template has no usable name to preserve. {REFRESH_TEMPLATES}")
+    else:
+        new_name = _clean_name(name)
     body = build_template(new_name, specs, unit=app.api.unit, device_type=app.api.device_type, template_id=row["id"])
     if detail.get("bgColor") is not None:
         body["bgColor"] = _as_int(detail["bgColor"], "bgColor", 0)
@@ -449,6 +453,8 @@ def update_workout(
     latest_row = select_template(app, template_id, rows=latest)
     if template_pair(latest_row) != template_pair(row):
         raise ToolError(f"The template changed while it was being read. {REFRESH_TEMPLATES}")
+    if name is None and latest_row["name"] != new_name:
+        raise ToolError(f"The template name changed or is no longer usable. {REFRESH_TEMPLATES}")
     if exercises is None:
         _check_preserved_exercise_count(latest_row, len(unused))
     before_codes = {r["code"] for r in latest}

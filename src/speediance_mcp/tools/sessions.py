@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import datetime as dt
+import math
+from decimal import Decimal, InvalidOperation
 from typing import Annotated, TypedDict
 
 from mcp.server.mcpserver.exceptions import ToolError
@@ -17,6 +19,7 @@ from ..speediance.parsing import (
     heart_rate_values,
     intervals_from,
     is_cardio,
+    nonnegative,
     rowing_telemetry,
     session_uuid,
 )
@@ -302,6 +305,30 @@ class WeeklySummary(TypedDict):
     weeks: list[TrainingWeek]
 
 
+def _weekly_metric(record: JsonObject, field: str) -> float:
+    raw = record.get(field)
+    if raw is None:
+        return 0.0
+    value = nonnegative(raw)
+    if value == 0 and isinstance(raw, str) and raw.lstrip().startswith("-"):
+        # A negative numeric string can underflow to -0.0 and bypass the float check.
+        try:
+            if not Decimal(raw).is_zero():
+                value = None
+        except InvalidOperation:
+            value = None
+    if value is None:
+        raise ToolError(f"Speediance returned an invalid {field} in training history.")
+    return value
+
+
+def _weekly_total(records: list[JsonObject], field: str) -> float:
+    total = sum((_weekly_metric(record, field) for record in records), 0.0)
+    if not math.isfinite(total):
+        raise ToolError(f"Speediance training history exceeds the supported weekly {field} total.")
+    return total
+
+
 def get_weekly_training_summary(
     app: App, weeks: Annotated[int, Field(strict=True, ge=1, le=52)] = 4,
 ) -> WeeklySummary:
@@ -340,8 +367,8 @@ def get_weekly_training_summary(
             "end": min(start + dt.timedelta(days=6), today).isoformat(),
             "sessions": len(trained),
             "trainingDays": len({r["startTime"][:10] for r in trained}),
-            "trainingMinutes": round(sum(r.get("trainingTime") or 0 for r in trained) / 60),
-            "volume": round(sum(r.get("totalCapacity") or 0 for r in trained), 2),
+            "trainingMinutes": round(_weekly_total(trained, "trainingTime") / 60),
+            "volume": round(_weekly_total(trained, "totalCapacity"), 2),
             "manualSessions": sum(r.get("type") == MANUAL_TYPE for r in trained),
             "phoneActivities": len(records) - len(trained),
         })
