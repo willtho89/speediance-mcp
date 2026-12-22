@@ -14,6 +14,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Literal, NamedTuple
 
 import httpx2
@@ -203,6 +204,7 @@ class SpeedianceClient:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         timeout: float = 30.0,
+        coach_home: Path | None = None,
     ) -> None:
         self.creds = creds
         self.region = region or (creds.region if creds else "Global")
@@ -216,6 +218,7 @@ class SpeedianceClient:
         self._last: float | None = None
         self._throttle_lock = threading.Lock()
         self._auth_lock = threading.Lock()
+        self._coach_home = coach_home
         self._on_credentials = on_credentials
         self._reload_credentials = reload_credentials
         self._pinned_scope: ContextVar[TemplateScope | None] = ContextVar("template_account_scope", default=None)
@@ -327,6 +330,9 @@ class SpeedianceClient:
         if expired or displaced:
             client_type = creds.client_type if creds else DEFAULT_CLIENT_TYPE
             allow_password = allow_password_relogin and (not displaced or client_type in RELOGIN_ON_DISPLACEMENT)
+            if self._coach_home is not None:
+                _retry = _retry and method == "GET"
+                allow_password = allow_password and client_type == "bike"
             # A new token cannot tell us whether the server already applied the write.
             if (auth and _retry and response_check != "write"
                     and self._relogin(sent_token, allow_password=allow_password)):
@@ -364,6 +370,18 @@ class SpeedianceClient:
     def delete(self, path: str, params: Query | None = None) -> object:
         return self.request("DELETE", path, params=params)
 
+    @contextmanager
+    def _renewal_lock(self) -> Iterator[None]:
+        # A local job and the HTTP process may both see the same expired token.
+        with self._auth_lock:
+            if self._coach_home is None or os.name != "posix":
+                yield
+            else:
+                import fcntl
+                with (self._coach_home / ".renew.lock").open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    yield
+
     def _relogin(self, stale_token: str | None, allow_password: bool = True) -> bool:
         """Recover from an auth failure of a request sent with `stale_token`. True means retry.
 
@@ -371,7 +389,7 @@ class SpeedianceClient:
         a remote sign-in, already wrote), so it always runs. Only the password re-login can steal a
         device's slot (code 90 on the phone's or the machine's client type) — `allow_password=False`
         skips it there."""
-        with self._auth_lock:
+        with self._renewal_lock():
             self._check_scope(self.creds)
             if self.creds and self.creds.token != stale_token:
                 return True  # another thread already refreshed the token
