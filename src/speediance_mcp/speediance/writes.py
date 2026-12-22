@@ -9,7 +9,11 @@ is in display units. New direct kg loads are in half steps below 10 kg and whole
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from decimal import Decimal
+from typing import NotRequired, TypedDict
+
+from ..models import ExerciseKind, JsonObject
 
 KG_LB_SCALE = 2.2
 MAX_WEIGHT = 1000.0
@@ -49,14 +53,50 @@ ACTION_WRITE_FIELDS = (
 )
 
 
-def _int(value, default=0) -> int:
+class RepTargets(TypedDict, total=False):
+    reps: int
+    rm: int
+
+
+class PrescribedSet(RepTargets):
+    rest: int
+    side: int | None
+    mode: int
+    weight: NotRequired[float]
+    seconds: NotRequired[int]
+    level: NotRequired[int | None]
+
+
+class WorkoutMovement(TypedDict):
+    groupId: int
+    name: str
+    kind: ExerciseKind
+    unilateral: bool
+    variantId: NotRequired[int]
+    sets: NotRequired[list[PrescribedSet]]
+    rmPreset: NotRequired[int | None]
+    selectCompletionMethod: NotRequired[str | None]
+    sportMode: NotRequired[str]
+    storedAction: NotRequired[JsonObject]
+
+
+def _optional_int(value: float | str | None) -> int | None:
+    if value is None:
+        return None
     try:
         return int(float(value))
     except (TypeError, ValueError, OverflowError):
-        return default
+        return None
 
 
-def _float(value) -> float | None:
+def _int(value: float | str | None, default: int = 0) -> int:
+    result = _optional_int(value)
+    return default if result is None else result
+
+
+def _float(value: float | str | None) -> float | None:
+    if value is None:
+        return None
     try:
         value = float(value)
     except (TypeError, ValueError, OverflowError):
@@ -64,18 +104,20 @@ def _float(value) -> float | None:
     return value if math.isfinite(value) else None
 
 
-def _csv(value) -> list[str]:
+def _csv(value: object) -> list[str]:
     text = str(value if value is not None else "").strip()
     return [part.strip() for part in text.split(",")] if text else []
 
 
-def _weight(raw: dict, number: int, *, unit: str | None = None, matching: bool = False) -> float:
+def _weight(raw: JsonObject, number: int, *, unit: str | None = None, matching: bool = False) -> float:
     """A reps set's weight: int/float or a plain numeric string, finite, 0-1000, at most one
     decimal place. Anything else — missing, a bool, "50 lb", NaN, inf, too many decimals — is a
     ValueError rather than a silent coercion to 0 or a silently rounded value."""
     value = raw.get("weight")
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         raise ValueError(f"set {number}: weight must be a number")
+    if value is None:
+        return None
     try:
         value = float(value)
     except (TypeError, ValueError, OverflowError):
@@ -95,7 +137,7 @@ def _weight(raw: dict, number: int, *, unit: str | None = None, matching: bool =
     return value
 
 
-def _whole(raw: dict, key: str, number: int) -> int:
+def _whole(raw: JsonObject, key: str, number: int) -> int:
     """A whole-number field (reps, seconds, level): an int, an integral float or a numeric string.
     Bools and fractional values (8.9 reps) are a ValueError, never truncated. Missing -> 0."""
     value = raw.get(key)
@@ -112,7 +154,7 @@ def _whole(raw: dict, key: str, number: int) -> int:
     return int(as_float)
 
 
-def _set_side(raw: dict, number: int) -> int | None:
+def _set_side(raw: JsonObject, number: int) -> int | None:
     """None/0 (no side), or 1 (left) / 2 (right) as an int."""
     value = raw.get("side")
     error = ValueError(f"set {number}: side must be 1 (left) or 2 (right)")
@@ -129,7 +171,7 @@ def _set_side(raw: dict, number: int) -> int | None:
     return int(as_float) or None
 
 
-def _set_mode(raw: dict, number: int, *, matching: bool) -> int:
+def _set_mode(raw: JsonObject, number: int, *, matching: bool) -> int:
     """Parse known modes for writes; a stored unknown code can only be matched, not invented."""
     value = raw.get("mode")
     if value is None:
@@ -141,7 +183,7 @@ def _set_mode(raw: dict, number: int, *, matching: bool) -> int:
     raise ValueError(f"set {number}: mode must be one of {', '.join(SET_MODES)}")
 
 
-def mode_name(code) -> str | int:
+def mode_name(code: int | str | None) -> str | int:
     """A sportMode code as its name; an unknown code stays a number."""
     code = _int(code, 1) or 1
     return MODE_NAMES.get(code, code)
@@ -168,7 +210,7 @@ def _kg_load(weight: float, number: int) -> float:
                      f"templates hold whole kg only, so use {low} or {high}")
 
 
-def rm_preset_for(sets: list[dict], requested=None) -> int | None:
+def rm_preset_for(sets: Sequence[RepTargets], requested: object = None) -> int | None:
     """Select a preset compatible with every reps/RM pair, or validate an explicit name or ID."""
     has_rm = [s.get("rm") is not None for s in sets]
     explicit = requested not in (None, "")
@@ -192,14 +234,14 @@ def rm_preset_for(sets: list[dict], requested=None) -> int | None:
     raise ValueError(f"these reps/RM pairs fit no requested Speediance RM preset ({profiles})")
 
 
-def validate_sets(kind: str, sets, default_rest: int = 60, *, unit: str | None = None,
-                  matching: bool = False) -> list[dict]:
+def validate_sets(kind: ExerciseKind, sets: object, default_rest: int = 60, *, unit: str | None = None,
+                  matching: bool = False) -> list[PrescribedSet]:
     """Validate new sets; matching=True only parses loads for equality with existing wire data."""
     if not isinstance(sets, list) or not sets:
         raise ValueError("needs at least one set")
     if len(sets) > 20:
         raise ValueError("at most 20 sets per exercise")
-    out = []
+    out: list[PrescribedSet] = []
     for number, raw in enumerate(sets, 1):
         if not isinstance(raw, dict):
             raise ValueError(f"set {number} must be an object")
@@ -213,7 +255,7 @@ def validate_sets(kind: str, sets, default_rest: int = 60, *, unit: str | None =
             reps = _whole(raw, "reps", number)
             if not 1 <= reps <= 100:
                 raise ValueError(f"set {number}: reps must be 1-100")
-            entry = {"reps": reps, "side": side, "rest": rest, "mode": mode}
+            entry: PrescribedSet = {"reps": reps, "side": side, "rest": rest, "mode": mode}
             if raw.get("rm") is not None:
                 rm = _whole(raw, "rm", number)
                 if not 1 <= rm <= 30:
@@ -223,7 +265,8 @@ def validate_sets(kind: str, sets, default_rest: int = 60, *, unit: str | None =
                 weight = RM_PLACEHOLDER_WEIGHT if raw.get("weight") is None else _weight(raw, number, matching=True)
                 if weight > MAX_WEIGHT:
                     raise ValueError(f"set {number}: fallback weight must be 0-{MAX_WEIGHT:g}")
-                entry.update(rm=rm, weight=weight)
+                entry["rm"] = rm
+                entry["weight"] = weight
             else:
                 entry["weight"] = _weight(raw, number, unit=unit, matching=matching)
             out.append(entry)
@@ -242,7 +285,7 @@ def validate_sets(kind: str, sets, default_rest: int = 60, *, unit: str | None =
     return out
 
 
-def _side(spec: dict, raw: dict, index: int) -> str:
+def _side(spec: WorkoutMovement, raw: PrescribedSet, index: int) -> str:
     if raw.get("side"):
         return str(raw["side"])
     if spec["unilateral"]:
@@ -250,7 +293,7 @@ def _side(spec: dict, raw: dict, index: int) -> str:
     return "0"
 
 
-def _stored_mode_csv(spec: dict, key: str, count: int) -> str:
+def _stored_mode_csv(spec: WorkoutMovement, key: str, count: int) -> str:
     """A spec's optional stored `selectCompletionMethod` CSV, when its entry count matches the set
     count; otherwise the "1" per set default."""
     values = _csv(spec.get(key))
@@ -259,7 +302,9 @@ def _stored_mode_csv(spec: dict, key: str, count: int) -> str:
     return ",".join("1" for _ in range(count))
 
 
-def build_template(name: str, specs: list[dict], *, unit: str, device_type: int, template_id=None) -> dict:
+def build_template(
+    name: str, specs: list[WorkoutMovement], *, unit: str, device_type: int, template_id: int | str | None = None
+) -> JsonObject:
     """The body in the account's display unit, which is what verify compares against. `unit` is
     not applied here: the server's unit handling is wire_body's, at save time."""
     actions, total = [], 0.0
@@ -306,7 +351,7 @@ def build_template(name: str, specs: list[dict], *, unit: str, device_type: int,
     return body
 
 
-def wire_body(body: dict, unit: str) -> dict:
+def wire_body(body: JsonObject, unit: str) -> JsonObject:
     """The body as it goes over the wire. build_template's body is in the account's display unit,
     which is what verify compares the read-back against. On a kg account the server reads a
     non-positive preset's `weights` and `capacity` as pounds and stores them divided by 2.2, and
@@ -339,7 +384,7 @@ def _scale_weight(value: str) -> str:
     return text.rstrip("0").rstrip(".") if "." in text else text
 
 
-def stored_actions(detail: dict) -> list[dict]:
+def stored_actions(detail: JsonObject) -> list[JsonObject]:
     """Template detail order; refuse a partial/malformed prescription before a full-list edit."""
     actions = detail.get("actionLibraryList")
     if not isinstance(actions, list) or not actions or not all(isinstance(a, dict) for a in actions):
@@ -347,12 +392,12 @@ def stored_actions(detail: dict) -> list[dict]:
     return sorted(actions, key=lambda a: _whole(a, "sort", 0))
 
 
-def stored_number(value) -> float | None:
+def stored_number(value: float | str | None) -> float | None:
     n = _float(value) if not isinstance(value, bool) else None
     return n if n is not None and math.isfinite(n) and n >= 0 else None
 
 
-def stored_capacity(action: dict) -> float:
+def stored_capacity(action: JsonObject) -> float:
     """Use stored capacity if available; a legacy detail can omit the derived value."""
     if action.get("capacity") is not None:
         capacity = stored_number(action["capacity"])
@@ -362,7 +407,7 @@ def stored_capacity(action: dict) -> float:
     return sum(int(c) * float(w) for c, w in zip(_csv(action.get("setsAndReps")), _csv(action.get("weights"))))
 
 
-def preserve_action(action: dict, *, group_id: int, kind: str, unit: str) -> dict:
+def preserve_action(action: JsonObject, *, group_id: int, kind: str, unit: str) -> JsonObject:
     """Copy the writable prescription, never read-side metadata or synthesized set defaults."""
     counts = _csv(action.get("setsAndReps"))
     if not counts or not all(c.isascii() and c.isdigit() and int(c) > 0 for c in counts):
@@ -404,7 +449,7 @@ def preserve_action(action: dict, *, group_id: int, kind: str, unit: str) -> dic
     return output
 
 
-def matches_prescription(action: dict, spec: dict, original: dict) -> bool:
+def matches_prescription(action: JsonObject, spec: WorkoutMovement, original: JsonObject) -> bool:
     """Compare only user-visible prescription, before carrying any opaque metadata."""
     requested = spec["sets"]
     stored = read_template({"actionLibraryList": [action]})["exercises"][0]["sets"]
@@ -443,7 +488,7 @@ def _same_load(a: float | None, b: float | None) -> bool:
     return a is not None and b is not None and math.isclose(a, b, rel_tol=0, abs_tol=FLOAT_DRIFT)
 
 
-def _stored_rm(action: dict) -> tuple[int, list[int]] | None:
+def _stored_rm(action: JsonObject) -> tuple[int, list[int]] | None:
     """Only a complete, supported reps profile identifies an RM movement; other counters are opaque."""
     pid = str(action.get("templatePresetId"))
     if pid not in {str(p) for p in RM_PRESET_IDS}:
@@ -456,7 +501,7 @@ def _stored_rm(action: dict) -> tuple[int, list[int]] | None:
     counts, rms = _csv(action.get("setsAndReps")), _csv(action.get("counterweight2"))
     if len(counts) != len(rms) or not counts or not all(n.isascii() and n.isdigit() for n in counts + rms):
         return None
-    pairs = [{"reps": int(count), "rm": int(rm)} for count, rm in zip(counts, rms)]
+    pairs: list[RepTargets] = [{"reps": int(count), "rm": int(rm)} for count, rm in zip(counts, rms)]
     try:
         rm_preset_for(pairs, pid)
     except ValueError:
@@ -464,7 +509,7 @@ def _stored_rm(action: dict) -> tuple[int, list[int]] | None:
     return int(pid), [pair["rm"] for pair in pairs]
 
 
-def read_template(detail: dict) -> dict:
+def read_template(detail: JsonObject) -> JsonObject:
     actions = sorted((detail or {}).get("actionLibraryList") or [], key=lambda a: a.get("sort") or 0)
     exercises = []
     for action in actions:
@@ -480,13 +525,13 @@ def read_template(detail: dict) -> dict:
                          "weight": _float(weights[i]) if i < len(weights) else None,
                          "level": _int(levels[i]) if i < len(levels) else 0,
                          "side": side if side in (1, 2) else None,
-                         "rest": _int(rests[i], None) if i < len(rests) else None,
+                         "rest": _optional_int(rests[i]) if i < len(rests) else None,
                          "mode": _int(modes[i], 1) or 1 if i < len(modes) else 1})
             if rm_profile is not None:
                 sets[-1]["rm"] = rm_profile[1][i]
         exercises.append({"name": action.get("title") or "", "actionLibraryId": action.get("actionLibraryId"),
                           "presetId": action.get("templatePresetId"),
-                          "presetName": PRESET_NAMES.get(_int(action.get("templatePresetId"), None)),
+                          "presetName": PRESET_NAMES.get(_int(action.get("templatePresetId"))),
                           "sets": sets, "sportMode": action.get("sportMode"),
                           "selectCompletionMethod": action.get("selectCompletionMethod")})
         if rm_profile is not None:
@@ -495,7 +540,7 @@ def read_template(detail: dict) -> dict:
             "durationMinute": detail.get("durationMinute"), "exercises": exercises}
 
 
-def sets_for_kind(kind: str, stored_sets: list[dict], default_rest: int = 60) -> list[dict]:
+def sets_for_kind(kind: str, stored_sets: list[JsonObject], default_rest: int = 60) -> list[JsonObject]:
     out = []
     for s in stored_sets:
         rest = s["rest"] if s["rest"] is not None else default_rest
@@ -510,7 +555,7 @@ def sets_for_kind(kind: str, stored_sets: list[dict], default_rest: int = 60) ->
     return out
 
 
-def verify(body: dict, stored: dict | None) -> list[str]:
+def verify(body: JsonObject, stored: JsonObject | None) -> list[str]:
     """Compare what was sent with what Speediance stored. An empty list means verified."""
     sent = body["actionLibraryList"]
     got = sorted((stored or {}).get("actionLibraryList") or [], key=lambda a: a.get("sort") or 0)
@@ -555,7 +600,7 @@ def verify(body: dict, stored: dict | None) -> list[str]:
     return problems
 
 
-def rounded_loads(body: dict, stored: dict | None, *, unit: str) -> list[str]:
+def rounded_loads(body: JsonObject, stored: JsonObject | None, *, unit: str) -> list[str]:
     """Explain apparent whole-kg truncations, without treating them as successful verification."""
     if unit != "kg":
         return []

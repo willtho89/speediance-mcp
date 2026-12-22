@@ -8,21 +8,25 @@ is read on its own; `maxHeartRate: 0` means "no watch".
 from __future__ import annotations
 
 import math
-from typing import Any
+from itertools import groupby, pairwise
+from typing import TypedDict
 
+from ..models import Exercise, ExerciseKind, JsonObject, ParsedSession, SetLog
 from .routes import FREE_ROUTE
 
 
-def _num(value) -> float | None:
+def _num(value: object) -> float | None:
+    if not isinstance(value, (int, float, str)):
+        return None
     try:
-        return float(value) if value is not None and value != "" else None
+        return float(value)
     except (TypeError, ValueError):
         return None
 
 
-def nums(value) -> list[float]:
+def nums(value: object) -> list[float]:
     """A telemetry series as floats; accepts a list or a CSV string. Non-numbers are dropped."""
-    if value is None:
+    if not isinstance(value, (str, list, tuple)):
         return []
     parts = value.split(",") if isinstance(value, str) else value
     out = []
@@ -33,7 +37,7 @@ def nums(value) -> list[float]:
     return out
 
 
-def kind_of(item: dict) -> str:
+def kind_of(item: JsonObject) -> ExerciseKind:
     """'reps', 'timed', or 'level' (Vita) — decides what a set's numbers mean."""
     method = item.get("completionMethod")
     if method == 5 or item.get("dataStatType") == 6:
@@ -43,7 +47,9 @@ def kind_of(item: dict) -> str:
     return "reps"
 
 
-def _side(value) -> int | None:
+def _side(value: int | str | None) -> int | None:
+    if value is None:
+        return None
     try:
         side = int(value)
     except (TypeError, ValueError):
@@ -51,12 +57,12 @@ def _side(value) -> int | None:
     return side if side in (1, 2) else None
 
 
-def _heart(value) -> float | None:
+def _heart(value: float | str | None) -> float | None:
     number = _num(value)
     return number if number and number > 0 else None
 
 
-def set_load(detail: dict, side: int | None, *, is_barbell: bool = False) -> float | None:
+def set_load(detail: JsonObject, side: int | None, *, is_barbell: bool = False) -> float | None:
     """The resistance of one set: side arrays first, `weights` only as a fallback.
 
     A pinned side (1/2) takes that side's max unless the movement is explicitly a barbell: the
@@ -77,13 +83,13 @@ def set_load(detail: dict, side: int | None, *, is_barbell: bool = False) -> flo
     return max(weights) if weights else None
 
 
-def _list_set(kind: str, raw: dict, index: int, *, is_barbell: bool = False) -> dict:
+def _list_set(kind: ExerciseKind, raw: JsonObject, index: int, *, is_barbell: bool = False) -> SetLog:
     detail = raw.get("trainingInfoDetail") or {}
     done = int(_num(raw.get("finishedCount")) or 0)
     target = int(_num(raw.get("targetCount")) or 0)
     seconds = int(_num(raw.get("time")) or 0)
     side = _side(raw.get("leftRight", detail.get("leftRight")))
-    entry = {
+    entry: SetLog = {
         "setIndex": index,
         "reps": done if kind != "timed" else None,
         "targetReps": target if kind == "reps" else None,
@@ -92,7 +98,6 @@ def _list_set(kind: str, raw: dict, index: int, *, is_barbell: bool = False) -> 
         "level": None,
         "side": side,
         "maxHeartRate": _heart(raw.get("maxHeartRate")),
-        "skipped": (done == 0) if kind == "reps" else (seconds == 0),
     }
     if kind == "reps":
         load = set_load(detail, side, is_barbell=is_barbell)
@@ -100,18 +105,20 @@ def _list_set(kind: str, raw: dict, index: int, *, is_barbell: bool = False) -> 
     if kind == "level":
         levels = nums(raw.get("level")) or nums(detail.get("level"))
         entry["level"] = int(max(levels)) if levels else None
-    for source, target_key in (("distance", "distance"), ("pace", "pace"), ("spm", "strokeRate")):
-        value = _num(raw.get(source))
-        if value:
-            entry[target_key] = value
+    if distance := _num(raw.get("distance")):
+        entry["distance"] = distance
+    if pace := _num(raw.get("pace")):
+        entry["pace"] = pace
+    if spm := _num(raw.get("spm")):
+        entry["strokeRate"] = spm
     return entry
 
 
-def _exercise(name, group_id, kind: str, entries: list[dict]) -> dict:
-    worked = [e for e in entries if not e["skipped"]]
+def summarize_sets(name: str | None, group_id: int | None, kind: ExerciseKind, entries: list[SetLog]) -> Exercise:
+    """Count completed sets and compute loads in the account's display unit."""
+    worked = [e for e in entries if (e["reps"] if kind == "reps" else e["seconds"])]
     for number, entry in enumerate(worked, 1):
         entry["setIndex"] = number
-        entry.pop("skipped")
     weights = [e["weight"] for e in worked if e["weight"] is not None]
     volume = sum((e["reps"] or 0) * (e["weight"] or 0) for e in worked) if kind == "reps" else 0.0
     return {
@@ -133,17 +140,17 @@ def _exercise(name, group_id, kind: str, entries: list[dict]) -> dict:
 PB_FLAGS = (("maxWeightPr", "weight"), ("totalCapacityPr", "volume"), ("oneRepMaxPr", "1RM"))
 
 
-def parse_list_exercises(payload) -> list[dict]:
+def parse_list_exercises(payload: object) -> list[Exercise]:
     """Custom-template, course and AI routes: a list of exercises with `finishedReps`."""
-    out = []
-    for raw in payload or []:
+    out: list[Exercise] = []
+    for raw in payload if isinstance(payload, list) else ():
         if not isinstance(raw, dict):
             continue
         kind = kind_of(raw)
         is_barbell = raw.get("isBarbell") in (1, "1")
         entries = [_list_set(kind, s, i, is_barbell=is_barbell) for i, s in enumerate(raw.get("finishedReps") or [], 1)
                    if isinstance(s, dict)]
-        exercise = _exercise(raw.get("actionLibraryName"), raw.get("actionLibraryGroupId"), kind, entries)
+        exercise = summarize_sets(raw.get("actionLibraryName"), raw.get("actionLibraryGroupId"), kind, entries)
         # These are service flags (observed on custom sessions), not records computed from sets.
         flags = [(raw.get(key), label) for key, label in PB_FLAGS]
         if any(value in (0, 1, "0", "1") for value, _ in flags):
@@ -158,7 +165,7 @@ SCALE_TOLERANCE = 0.01
 KG_LB_SCALE = 2.2
 
 
-def free_scale(payload: dict) -> tuple[float, str | None]:
+def free_scale(payload: JsonObject) -> tuple[float, str | None]:
     """Free Lift set capacities are x2.2 on kg accounts and unscaled on lb accounts.
 
     Reconcile the sets' capacity sum against the session's own total instead of guessing.
@@ -179,7 +186,7 @@ def free_scale(payload: dict) -> tuple[float, str | None]:
                  f"session reports {total:.1f}); showing the raw values.")
 
 
-def parse_free_exercises(payload) -> tuple[list[dict], list[str]]:
+def parse_free_exercises(payload: object) -> tuple[list[Exercise], list[str]]:
     """`freeTraining`: one object with actionList[].setList[] (summary + rawRepList)."""
     if not isinstance(payload, dict):
         return [], []
@@ -187,7 +194,7 @@ def parse_free_exercises(payload) -> tuple[list[dict], list[str]]:
     out = []
     for action in payload.get("actionList") or []:
         kind = kind_of(action)
-        entries = []
+        entries: list[SetLog] = []
         for index, st in enumerate(action.get("setList") or [], 1):
             summary = st.get("summary") or {}
             done = int(_num(summary.get("finishedCount")) or 0)
@@ -202,13 +209,12 @@ def parse_free_exercises(payload) -> tuple[list[dict], list[str]]:
                 "level": None,
                 "side": _side(summary.get("leftRight")),
                 "maxHeartRate": _heart(summary.get("maxHeartRate")),
-                "skipped": (done == 0) if kind == "reps" else (seconds == 0),
             })
-        out.append(_exercise(action.get("actionLibraryName"), action.get("groupId"), kind, entries))
+        out.append(summarize_sets(action.get("actionLibraryName"), action.get("groupId"), kind, entries))
     return out, ([warning] if warning else [])
 
 
-def normalize_session(route: str, payload) -> dict:
+def normalize_session(route: str, payload: object) -> ParsedSession:
     if route == FREE_ROUTE:
         exercises, warnings = parse_free_exercises(payload)
     else:
@@ -216,7 +222,7 @@ def normalize_session(route: str, payload) -> dict:
     return {"exercises": exercises, "warnings": warnings}
 
 
-def session_uuid(payload) -> str | None:
+def session_uuid(payload: object) -> str | None:
     """The session's recording id, whatever it is used for.
 
     Unlike `find_uuid`, this does NOT consult `showHeartGraph`. A rowing session
@@ -224,73 +230,72 @@ def session_uuid(payload) -> str | None:
     uuid that the rowing-telemetry endpoint is keyed on.
     """
     if isinstance(payload, dict):
-        return payload.get("uuid") or None
-    for raw in payload or []:
+        uuid = payload.get("uuid")
+        return uuid if isinstance(uuid, str) and uuid else None
+    for raw in payload if isinstance(payload, list) else ():
         if not isinstance(raw, dict):
             continue
         for st in raw.get("finishedReps") or []:
             uuid = (st.get("trainingInfoDetail") or {}).get("uuid") if isinstance(st, dict) else None
-            if uuid:
+            if isinstance(uuid, str) and uuid:
                 return uuid
     return None
 
 
-def find_uuid(route: str, payload) -> str | None:
+def find_uuid(route: str, payload: object) -> str | None:
     """The watch recording id used by the heart-rate graph endpoint, if any."""
-    if isinstance(payload, dict):
-        if payload.get("showHeartGraph") in (0, False):
-            return None
-        return payload.get("uuid") or None
-    for raw in payload or []:
-        if not isinstance(raw, dict):
-            continue
-        for st in raw.get("finishedReps") or []:
-            uuid = (st.get("trainingInfoDetail") or {}).get("uuid") if isinstance(st, dict) else None
-            if uuid:
-                return uuid
-    return None
+    if isinstance(payload, dict) and payload.get("showHeartGraph") in (0, False):
+        return None
+    return session_uuid(payload)
 
 
 # --- cardio --------------------------------------------------------------------
 
 def _round(value: float, digits: int) -> float:
     """Round half up."""
-    factor = 10 ** digits
+    factor = 10.0 ** digits
     return math.floor(value * factor + 0.5) / factor
 
 
-def is_cardio(data: dict) -> bool:
+def is_cardio(data: JsonObject) -> bool:
     return ((_num(data.get("totalDistance")) or 0) > 0
             or data.get("existBoatingSkiDataGraph") is True
             or data.get("courseType") == 2)
 
 
-def derive_cardio_stats(summary: dict) -> dict:
+def derive_cardio_stats(summary: JsonObject) -> JsonObject:
     """Session totals -> rowing/ski metrics. Missing or zero inputs give None, never NaN."""
     duration = _num(summary.get("trainingTime"))
     distance = _num(summary.get("totalDistance"))
     calories = _num(summary.get("calorie"))
     energy = _num(summary.get("totalEnergy"))
-    has_duration = duration is not None and duration > 0
-    has_distance = distance is not None and distance > 0
+    pace = speed = calories_per_min = watts = None
+    if duration is not None and duration > 0:
+        if distance is not None and distance > 0:
+            pace = _round(duration / (distance / 500.0), 1)
+            speed = _round(distance / duration, 2)
+        if calories is not None:
+            calories_per_min = _round(calories / (duration / 60.0), 1)
+        if energy is not None and energy > 0:
+            watts = int(_round(energy / duration, 0))
     return {
         "durationSec": int(duration) if duration is not None else None,
         "distanceM": _round(distance, 2) if distance is not None else None,
-        "pace500": _round(duration / (distance / 500.0), 1) if has_duration and has_distance else None,
-        "speedMs": _round(distance / duration, 2) if has_duration and has_distance else None,
+        "pace500": pace,
+        "speedMs": speed,
         "calorie": calories,
-        "calPerMin": _round(calories / (duration / 60.0), 1) if has_duration and calories is not None else None,
+        "calPerMin": calories_per_min,
         "energyKJ": _round(energy / 1000.0, 1) if energy is not None else None,
-        "avgWatts": int(_round(energy / duration, 0)) if has_duration and energy and energy > 0 else None,
+        "avgWatts": watts,
         "completion": _num(summary.get("completionRate")),
         "rpe": _num(summary.get("rpe")),
     }
 
 
-def intervals_from(payload) -> list[dict]:
+def intervals_from(payload: object) -> list[JsonObject]:
     """Per-interval rows for guided cardio (the `freeTrainingDetail` route)."""
-    out = []
-    for raw in payload or []:
+    out: list[JsonObject] = []
+    for raw in payload if isinstance(payload, list) else ():
         if not isinstance(raw, dict):
             continue
         for st in raw.get("finishedReps") or []:
@@ -315,11 +320,20 @@ def intervals_from(payload) -> list[dict]:
 _ROW_BAND = ("minSpm", "maxSpm", "minResistance", "maxResistance")
 
 
-def _rowing_points(data) -> list[dict]:
+class RowingPoint(TypedDict):
+    time: int
+    strokeRate: float
+    pace500: float | None
+    watts: float | None
+    resistance: float | None
+    band: tuple[float | None, ...]
+
+
+def _rowing_points(data: object) -> list[RowingPoint]:
     """Normalise `pointDataList` into time-ordered samples, dropping unusable ones."""
     raw = data.get("pointDataList") if isinstance(data, dict) else data
-    points = []
-    for item in raw or []:
+    points: list[RowingPoint] = []
+    for item in raw if isinstance(raw, list) else ():
         if not isinstance(item, dict):
             continue
         seconds = _num(item.get("time"))
@@ -337,13 +351,13 @@ def _rowing_points(data) -> list[dict]:
     return points
 
 
-def _sample_seconds(points: list[dict]) -> int:
+def _sample_seconds(points: list[RowingPoint]) -> int:
     """The gap between samples, as the smallest positive step seen (they are evenly spaced)."""
-    gaps = [b["time"] - a["time"] for a, b in zip(points, points[1:]) if b["time"] > a["time"]]
+    gaps = [b["time"] - a["time"] for a, b in pairwise(points) if b["time"] > a["time"]]
     return int(min(gaps)) if gaps else 0
 
 
-def _rowing_stats(points: list[dict], sample_seconds: int) -> dict:
+def _rowing_stats(points: list[RowingPoint], sample_seconds: int) -> JsonObject:
     """Averages over STROKING samples only.
 
     A sample with `strokeRate` 0 is the athlete not pulling — the flywheel spin-up at
@@ -368,7 +382,7 @@ def _rowing_stats(points: list[dict], sample_seconds: int) -> dict:
     }
 
 
-def rowing_telemetry(data) -> dict:
+def rowing_telemetry(data: object) -> JsonObject:
     """`app/boatingSkiDataGraph/{uuid}` -> per-block rowing/ski detail.
 
     The samples carry the workout's programmed target band (`minSpm`/`maxSpm` and
@@ -381,31 +395,30 @@ def rowing_telemetry(data) -> dict:
         return {"available": False,
                 "reason": "No rowing telemetry for this session (the machine recorded no samples)."}
     sample_seconds = _sample_seconds(points)
-    blocks: list[dict] = []
-    for point in points:
-        if not blocks or blocks[-1]["band"] != point["band"]:
-            blocks.append({"band": point["band"], "points": []})
-        blocks[-1]["points"].append(point)
-
+    blocks = groupby(points, key=lambda p: p["band"])
     out_blocks = []
-    for number, block in enumerate(blocks, 1):
-        members = block["points"]
-        min_spm, max_spm, min_res, max_res = block["band"]
+    for number, (band, samples) in enumerate(blocks, 1):
+        members = list(samples)
+        min_spm, max_spm, min_res, max_res = band
         stats = _rowing_stats(members, sample_seconds)
-        # No band means no target to be inside of — distinct from being outside one,
-        # so this stays None rather than collapsing to 0%.
-        has_band = min_spm is not None and max_spm is not None
-        in_band = [p for p in members
-                   if p["strokeRate"] > 0 and has_band and min_spm <= p["strokeRate"] <= max_spm]
-        working_samples = len([p for p in members if p["strokeRate"] > 0]) if has_band else 0
+        # No band is distinct from being outside one.
+        target_rate = target_resistance = in_target = None
+        if min_spm is not None and max_spm is not None:
+            target_rate = f"{int(min_spm)}-{int(max_spm)}"
+            rates = [p["strokeRate"] for p in members if p["strokeRate"] > 0]
+            if rates:
+                hits = sum(min_spm <= rate <= max_spm for rate in rates)
+                in_target = _round(100.0 * hits / len(rates), 1)
+        if min_res is not None and max_res is not None:
+            target_resistance = f"{int(min_res)}-{int(max_res)}"
         out_blocks.append({
             "block": number,
             "startSec": members[0]["time"],
             "endSec": members[-1]["time"] + sample_seconds,
             "seconds": len(members) * sample_seconds,
-            "targetStrokeRate": f"{int(min_spm)}-{int(max_spm)}" if None not in (min_spm, max_spm) else None,
-            "targetResistance": f"{int(min_res)}-{int(max_res)}" if None not in (min_res, max_res) else None,
-            "inTargetPercent": _round(100.0 * len(in_band) / working_samples, 1) if working_samples else None,
+            "targetStrokeRate": target_rate,
+            "targetResistance": target_resistance,
+            "inTargetPercent": in_target,
             **stats,
         })
 
@@ -419,13 +432,13 @@ def rowing_telemetry(data) -> dict:
 _HR_KEYS = ("heart", "hr", "bpm", "value", "rate")
 
 
-def heart_rate_values(data: Any) -> list[float]:
+def heart_rate_values(data: object) -> list[float]:
     """Pull positive heart-rate samples out of the graph payload, whatever its exact shape."""
     items = data
     if isinstance(data, dict):
         items = next((v for v in data.values() if isinstance(v, list)), [])
     out = []
-    for item in items or []:
+    for item in items if isinstance(items, list) else ():
         value = None
         if isinstance(item, (int, float)) and not isinstance(item, bool):
             value = float(item)
@@ -440,14 +453,14 @@ def heart_rate_values(data: Any) -> list[float]:
     return out
 
 
-def downsample(values: list, limit: int) -> list:
+def downsample[T](values: list[T], limit: int) -> list[T]:
     if len(values) <= limit:
         return list(values)
     step = math.ceil(len(values) / limit)
     return list(values[::step])
 
 
-def epley(weight, reps) -> float:
+def epley(weight: float | str | None, reps: int | str | None) -> float:
     """Estimated one-rep max: weight x (1 + reps/30)."""
     w = _num(weight) or 0.0
     r = int(reps or 0)

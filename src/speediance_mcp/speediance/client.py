@@ -10,12 +10,15 @@ import os
 import re
 import threading
 import time
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
-from typing import Any, Callable
 
 import httpx2
+from httpx2 import BaseTransport
 
 from ..config import Credentials
+
+type Query = Mapping[str, str | int] | list[tuple[str, str | int | float | bool | None]]
 
 # The API version-gates content on the app version this client declares. 41000 = v4.10.0.
 # Do NOT raise this or change it rapidly: the server answers implausibly-high or rapidly
@@ -78,7 +81,7 @@ class ServerError(SpeedianceError):
 class Rejected(SpeedianceError):
     """The API answered with a non-zero body code."""
 
-    def __init__(self, code: Any, message: str, *, status_code: int | None = None):
+    def __init__(self, code: object, message: str, *, status_code: int | None = None) -> None:
         super().__init__(f"Speediance rejected the request (code {code}): {message}")
         self.code = code
         self.api_message = message
@@ -107,11 +110,19 @@ def _tz_headers() -> dict[str, str]:
 
 
 class SpeedianceClient:
-    def __init__(self, creds: Credentials | None, *, region: str | None = None, transport=None,
-                 min_interval: float = 1.0, on_credentials: Callable[[Credentials], None] | None = None,
-                 reload_credentials: Callable[[], Credentials | None] | None = None,
-                 sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
-                 timeout: float = 30.0):
+    def __init__(
+        self,
+        creds: Credentials | None,
+        *,
+        region: str | None = None,
+        transport: BaseTransport | None = None,
+        min_interval: float = 1.0,
+        on_credentials: Callable[[Credentials], object] | None = None,
+        reload_credentials: Callable[[], Credentials | None] | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
+        timeout: float = 30.0,
+    ) -> None:
         self.creds = creds
         self.region = region or (creds.region if creds else "Global")
         if self.region not in HOSTS:
@@ -158,9 +169,19 @@ class SpeedianceClient:
             headers["Token"] = self.creds.token
         return headers
 
-    def request(self, method: str, path: str, *, params=None, json=None, auth: bool = True,
-                _retry: bool = True, _login_as: str | None = None, language: str | None = None,
-                allow_password_relogin: bool = True) -> Any:
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Query | None = None,
+        json: object = None,
+        auth: bool = True,
+        _retry: bool = True,
+        _login_as: str | None = None,
+        language: str | None = None,
+        allow_password_relogin: bool = True,
+    ) -> object:
         if auth and not self.creds:
             raise AuthExpired("Not logged in to Speediance.")
         self._throttle()
@@ -200,13 +221,13 @@ class SpeedianceClient:
             raise Rejected(code, message, status_code=resp.status_code)
         return body.get("data") if is_dict else body
 
-    def get(self, path: str, params=None, *, language: str | None = None) -> Any:
+    def get(self, path: str, params: Query | None = None, *, language: str | None = None) -> object:
         return self.request("GET", path, params=params, language=language)
 
-    def post(self, path: str, json: Any) -> Any:
+    def post(self, path: str, json: object) -> object:
         return self.request("POST", path, json=json)
 
-    def delete(self, path: str, params=None) -> Any:
+    def delete(self, path: str, params: Query | None = None) -> object:
         return self.request("DELETE", path, params=params)
 
     def _relogin(self, stale_token: str | None, allow_password: bool = True) -> bool:
@@ -271,6 +292,7 @@ class SpeedianceClient:
         # Only the phone-type login reports the account's display unit (`unit`: 1 = lb). NANO/BIKE
         # responses carry `weightUnit` instead, which is 0 even on lb accounts (verified live
         # 2026-09-28) -- so never infer kg from a missing field: keep what we know.
+        unit_value: str | None
         if data.get("unit") is not None:
             unit_value = "lb" if data.get("unit") == 1 else "kg"
         else:

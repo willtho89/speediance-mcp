@@ -5,14 +5,18 @@ from __future__ import annotations
 from mcp.server.mcpserver.exceptions import ToolError
 
 from ..library import resolve_exercise
+from ..models import JsonObject, LibraryExercise
 from ..speediance import offmachine as adapt
 from ._common import library_items, parse_date
+from .context import App
 
 MAX_EXERCISES = 40
 MAX_SETS_PER_EXERCISE = 50
 
 
-def _soft_resolve(items: list[dict], name: str, group_id) -> tuple[int | None, str, str]:
+def _soft_resolve(
+    items: list[LibraryExercise], name: str | None, group_id: int | str | None
+) -> tuple[int | None, str, str]:
     """Resolve a movement to a Speediance group id WITHOUT failing when there is none.
 
     Unlike resolve_group, an unmatched name is not an error here: a movement Speediance
@@ -27,9 +31,9 @@ def _soft_resolve(items: list[dict], name: str, group_id) -> tuple[int | None, s
     cleaned = str(name or "").strip()
     if not cleaned:
         raise ToolError("Every exercise needs a name.")
-    item, candidates = resolve_exercise(items, cleaned)
-    if item:
-        return item["groupId"], item["name"], "matched by name"
+    match, candidates = resolve_exercise(items, cleaned)
+    if match:
+        return match["groupId"], match["name"], "matched by name"
     # Ambiguity is NOT fatal either: logging the workout matters more than picking the
     # exact library row, and the reply says which movements went unmatched so the user or
     # the model can refine them later.
@@ -38,8 +42,8 @@ def _soft_resolve(items: list[dict], name: str, group_id) -> tuple[int | None, s
     return None, cleaned, why
 
 
-def log_off_machine_workout(app, day: str, exercises: list[dict], location: str = "",
-                            training_id: int | None = None) -> dict:
+def log_off_machine_workout(app: App, day: str, exercises: list[JsonObject], location: str = "",
+                            training_id: int | None = None) -> JsonObject:
     """Record a workout done AWAY from the Gym Monster — a hotel gym, free weights, anywhere else.
 
     Use this when the user describes training that did not happen on the machine. Speediance's
@@ -112,7 +116,7 @@ def log_off_machine_workout(app, day: str, exercises: list[dict], location: str 
     return out
 
 
-def get_off_machine_log(app, start: str, end: str) -> dict:
+def get_off_machine_log(app: App, start: str, end: str) -> JsonObject:
     """Off-machine workouts (hotel gyms, free weights) logged between two dates, inclusive.
 
     This is the exercise detail for days trained away from the machine — Speediance stores none
@@ -133,7 +137,7 @@ def get_off_machine_log(app, start: str, end: str) -> dict:
                     "Nothing logged off the machine in this window."}
 
 
-def delete_off_machine_day(app, day: str) -> dict:
+def delete_off_machine_day(app: App, day: str) -> JsonObject:
     """Remove every off-machine set logged for one day.
 
     Only touches our own store — it cannot and does not delete anything from Speediance, so a

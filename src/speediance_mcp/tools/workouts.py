@@ -6,19 +6,32 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
 from ..library import accessory_names, summarize_exercise, variant_id
+from ..models import JsonObject, LibraryExercise
 from ..speediance.api import PLAN_CALENDAR_TYPES, InvalidCoursePlan, PlanNotFound
 from ..speediance.client import Rejected
 from ..speediance.course import course_actions, group_id, read_course
 from ..speediance.writes import (
-    build_template, matches_prescription, mode_name, preserve_action, read_template, rm_preset_for, rounded_loads,
-    sets_for_kind, stored_actions, stored_number, validate_sets, verify,
+    WorkoutMovement,
+    build_template,
+    matches_prescription,
+    mode_name,
+    preserve_action,
+    read_template,
+    rm_preset_for,
+    rounded_loads,
+    sets_for_kind,
+    stored_actions,
+    stored_number,
+    validate_sets,
+    verify,
 )
-from ._common import resolve_group
+from ._common import require_group_id, resolve_group
+from .context import App
 
 MAX_NAME = 60
 
 
-def _row_by_code(app, handle) -> dict:
+def _row_by_code(app: App, handle: str | int) -> JsonObject:
     """A template by its `code` (preferred — it survives edits) or its current numeric id."""
     key = str(handle if handle is not None else "").strip()
     for row in app.api.templates():
@@ -27,15 +40,16 @@ def _row_by_code(app, handle) -> dict:
     raise ToolError(f"No workout template {key!r}. Call list_my_workouts for current codes.")
 
 
-def _by_variant(app) -> dict:
+def _by_variant(app: App) -> dict[int, JsonObject]:
     out = {}
     for raw in app.api.library():
         for variant in raw.get("actionLibraryList") or []:
-            out[variant.get("id")] = raw
+            if "id" in variant:
+                out[variant["id"]] = raw
     return out
 
 
-def list_my_workouts(app) -> dict:
+def list_my_workouts(app: App) -> JsonObject:
     """The user's saved custom workout templates. Use a template's `code` with get_workout,
     update_workout, delete_workout or schedule_workout."""
     rows = app.api.templates()
@@ -47,7 +61,7 @@ def list_my_workouts(app) -> dict:
                     "never delete one without asking the user."}
 
 
-def get_workout(app, code: str) -> dict:
+def get_workout(app: App, code: str) -> JsonObject:
     """A template's full prescription: exercises in order, each set's reps (or seconds), weight,
     Vita level, side, rest and mode (standard, chain or eccentric; an unknown code stays numeric).
     Weights are in displayUnit. Customize (-1) uses direct weights; positive presets may resolve
@@ -72,8 +86,8 @@ def get_workout(app, code: str) -> dict:
     return {**workout, "displayUnit": app.api.unit}
 
 
-def get_planned_session(app, course_id: Annotated[int, Field(strict=True, gt=0)],
-                        type: Annotated[int, Field(strict=True)] | None = None) -> dict:
+def get_planned_session(app: App, course_id: Annotated[int, Field(strict=True, gt=0)],
+                        type: Annotated[int, Field(strict=True)] | None = None) -> JsonObject:
     """Read ordered exercises and prescribed sets, with weights in displayUnit. Pass the current
     numeric courseId from browse_programs (not courseCode) to read only an official course.
     For a calendar booking, use the `courseId` and explicit calendar `type` (1 or 2 for an
@@ -103,7 +117,7 @@ def get_planned_session(app, course_id: Annotated[int, Field(strict=True, gt=0)]
     return {**read_course(detail, actions, groups), "planType": plan_type, "displayUnit": app.api.unit}
 
 
-def _as_int(value, field: str, number: int) -> int:
+def _as_int(value: int | float | str, field: str, number: int) -> int:
     try:
         if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
             raise ValueError
@@ -112,7 +126,7 @@ def _as_int(value, field: str, number: int) -> int:
         raise ToolError(f"exercises[{number}].{field} must be a whole number.") from None
 
 
-def _id_alias(exercise: dict, keys: tuple[str, str], number: int, *, zero_missing: bool = False) -> int | None:
+def _id_alias(exercise: JsonObject, keys: tuple[str, str], number: int, *, zero_missing: bool = False) -> int | None:
     values = [_as_int(exercise[key], key, number) for key in keys if exercise.get(key) is not None]
     if zero_missing:
         values = [value for value in values if value != 0]  # existing name-based callers may use group_id=0
@@ -121,7 +135,7 @@ def _id_alias(exercise: dict, keys: tuple[str, str], number: int, *, zero_missin
     return values[0] if values else None
 
 
-def _completion_csv(value, count: int, number: int) -> str | None:
+def _completion_csv(value: object, count: int, number: int) -> str | None:
     if value in (None, ""):
         return None
     values = [part.strip() for part in str(value).split(",")]
@@ -130,22 +144,24 @@ def _completion_csv(value, count: int, number: int) -> str | None:
     return ",".join(values)
 
 
-def _preserved(action: dict, item: dict, unit: str) -> dict:
+def _preserved(action: JsonObject, item: LibraryExercise, unit: str) -> JsonObject:
     try:
         if action.get("groupId") not in (None, "", 0, "0", item["groupId"], str(item["groupId"])):
             raise ValueError("stored exercise group contradicts its variant")
-        return preserve_action(action, group_id=item["groupId"], kind=item["kind"], unit=unit)
+        return preserve_action(action, group_id=require_group_id(item), kind=item["kind"], unit=unit)
     except ValueError as exc:
         raise ToolError(f"Can't safely keep '{item['name']}' ({exc}); pass the full exercises list with "
                         "a replacement for this movement instead.") from None
 
 
-def _resolve_specs(app, exercises, unused: list[dict] | None = None) -> list[dict]:
+def _resolve_specs(
+    app: App, exercises: list[JsonObject], unused: list[JsonObject] | None = None
+) -> list[WorkoutMovement]:
     if not isinstance(exercises, list) or not exercises:
         raise ToolError("exercises must be a non-empty list.")
     raw_by_id = {raw.get("id"): raw for raw in app.api.library()}
     variants = {str(v.get("id")): raw for raw in raw_by_id.values() for v in raw.get("actionLibraryList") or []}
-    specs = []
+    specs: list[WorkoutMovement] = []
     for number, exercise in enumerate(exercises, 1):
         if not isinstance(exercise, dict):
             raise ToolError(f"exercises[{number}] must be an object.")
@@ -160,15 +176,21 @@ def _resolve_specs(app, exercises, unused: list[dict] | None = None) -> list[dic
                                 f"{owner['id']}, not {group_id}.")
             group_id = owner["id"]
         item = resolve_group(app, str(exercise.get("name") or ""), group_id or 0)
-        vid = pinned if pinned is not None else variant_id(raw_by_id.get(item["groupId"]) or {})
+        group_id = require_group_id(item)
+        vid = pinned if pinned is not None else variant_id(raw_by_id.get(group_id) or {})
         if vid is None:
             raise ToolError(f"{item['name']} has no playable variant in the library.")
         raw_rest = exercise.get("rest_seconds")
         rest_seconds = 60 if raw_rest is None else _as_int(raw_rest, "rest_seconds", number)
         if not 0 <= rest_seconds <= 600:
             raise ToolError(f"exercises[{number}].rest_seconds must be 0-600.")
-        spec = {"groupId": item["groupId"], "variantId": vid, "name": item["name"],
-                "kind": item["kind"], "unilateral": item["unilateral"]}
+        spec: WorkoutMovement = {
+            "groupId": group_id,
+            "variantId": vid,
+            "name": item["name"],
+            "kind": item["kind"],
+            "unilateral": item["unilateral"],
+        }
         try:
             candidates = []
             if unused:
@@ -182,7 +204,7 @@ def _resolve_specs(app, exercises, unused: list[dict] | None = None) -> list[dic
             spec["rmPreset"] = rm_preset_for(sets, exercise.get("rm_preset"))
             spec["selectCompletionMethod"] = _completion_csv(exercise.get("selectCompletionMethod"), len(sets), number)
             matches = [a for a in candidates if matches_prescription(a, spec, exercise)]
-            if matches:
+            if matches and unused is not None:
                 preserved = [_preserved(a, item, app.api.unit) for a in matches]
                 if any(a != preserved[0] for a in preserved[1:]):
                     raise ToolError(f"{item['name']}: ambiguous stored movements; can't safely preserve their settings.")
@@ -196,10 +218,10 @@ def _resolve_specs(app, exercises, unused: list[dict] | None = None) -> list[dic
     return specs
 
 
-def _specs_from_stored(app, actions: list[dict]) -> list[dict]:
+def _specs_from_stored(app: App, actions: list[JsonObject]) -> list[WorkoutMovement]:
     variants = {str(key): raw for key, raw in _by_variant(app).items()}
     names = accessory_names(app.api.accessories())
-    specs = []
+    specs: list[WorkoutMovement] = []
     for action in actions:
         raw = variants.get(str(action.get("actionLibraryId")))
         if raw is None:
@@ -207,11 +229,17 @@ def _specs_from_stored(app, actions: list[dict]) -> list[dict]:
                             "it's no longer in the library. "
                             "Pass the full exercises list instead.")
         item = summarize_exercise(raw, names)
-        specs.append({**item, "storedAction": _preserved(action, item, app.api.unit)})
+        specs.append({
+            "groupId": require_group_id(item),
+            "name": item["name"],
+            "kind": item["kind"],
+            "unilateral": item["unilateral"],
+            "storedAction": _preserved(action, item, app.api.unit),
+        })
     return specs
 
 
-def _avoided_flags(app, specs: list[dict]) -> dict:
+def _avoided_flags(app: App, specs: list[WorkoutMovement]) -> JsonObject:
     """Any spec whose groupId the user has marked ⊘avoided, so the caller can tell them."""
     marks = app.memory.marks()
     avoided = [{"groupId": s["groupId"], "name": s["name"], "reason": marks[s["groupId"]]["reason"]}
@@ -224,7 +252,7 @@ def _avoided_flags(app, specs: list[dict]) -> dict:
                               "Tell the user."}
 
 
-def _fact_guard(app) -> dict:
+def _fact_guard(app: App) -> JsonObject:
     """The user's hard constraints and uncurated legacy facts, so the caller re-checks the workout."""
     digest = app.memory.fact_digest()
     out = {}
@@ -237,7 +265,7 @@ def _fact_guard(app) -> dict:
     return out
 
 
-def _verified(app, body: dict, row: dict) -> dict:
+def _verified(app: App, body: JsonObject, row: JsonObject) -> JsonObject:
     stored = app.api.template(row["code"])
     mismatches = []
     if isinstance(stored, dict):
@@ -271,14 +299,14 @@ def _verified(app, body: dict, row: dict) -> dict:
     return out
 
 
-def _clean_name(name) -> str:
+def _clean_name(name: object) -> str:
     name = str(name or "").strip()
     if not name or len(name) > MAX_NAME:
         raise ToolError(f"name must be 1-{MAX_NAME} characters.")
     return name
 
 
-def create_workout(app, name: str, exercises: list[dict]) -> dict:
+def create_workout(app: App, name: str, exercises: list[JsonObject]) -> JsonObject:
     """Create a custom workout template. `exercises` is an ordered list of
     {"name": "..." or "group_id": N, "sets": [...], "rest_seconds": 60}. Sets by movement kind:
     reps -> {"reps": 10, "weight": 50}; timed -> {"seconds": 45}; Vita (level) -> {"seconds": 30, "level": 12}.
@@ -314,7 +342,9 @@ def create_workout(app, name: str, exercises: list[dict]) -> dict:
     return {**_verified(app, body, max(created, key=lambda r: r.get("id") or 0)), **avoided, **_fact_guard(app)}
 
 
-def update_workout(app, template_id: str | int, name: str | None = None, exercises: list[dict] | None = None) -> dict:
+def update_workout(
+    app: App, template_id: str | int, name: str | None = None, exercises: list[JsonObject] | None = None
+) -> JsonObject:
     """Edit a template in place (an edit never uses a new slot). `template_id` is its `code` (preferred)
     or numeric id. Omitted fields keep their current value; `exercises`, when given, replaces the whole
     list (same format as create_workout) — start from get_workout and keep the exact variant and
@@ -384,7 +414,7 @@ def update_workout(app, template_id: str | int, name: str | None = None, exercis
     return out
 
 
-def delete_workout(app, template_id: str | int) -> dict:
+def delete_workout(app: App, template_id: str | int) -> JsonObject:
     """Permanently delete a custom template, by `code` (preferred) or numeric id. Not reversible —
     only when the user asked for it."""
     row = _row_by_code(app, template_id)

@@ -4,15 +4,24 @@ import datetime as dt
 
 from mcp.server.mcpserver.exceptions import ToolError
 
+from ..models import Exercise, JsonObject, SetLog
 from ..speediance import offmachine as offmachine_adapt
 from ..speediance.muscles import attribute, muscle_index, ratios, untrained
 from ..speediance.parsing import KG_LB_SCALE, epley, round_half
-from ._common import is_health_import, other_activity, record_summary, resolve_group, session_exercises
+from ._common import (
+    is_health_import,
+    other_activity,
+    record_summary,
+    require_group_id,
+    resolve_group,
+    session_exercises,
+)
+from .context import App
 
 MAX_SESSIONS_SCANNED = 10
 
 
-def _age(birthday, today: dt.date) -> int | None:
+def _age(birthday: object, today: dt.date) -> int | None:
     try:
         born = dt.date.fromisoformat(str(birthday)[:10])
     except ValueError:
@@ -20,7 +29,7 @@ def _age(birthday, today: dt.date) -> int | None:
     return today.year - born.year - ((today.month, today.day) < (born.month, born.day))
 
 
-def _window(app, days: int) -> tuple[list[dict], list[dict]]:
+def _window(app: App, days: int) -> tuple[list[JsonObject], list[JsonObject]]:
     """(gym sessions, phone-health imports) in the last `days` days, newest first."""
     today = app.api.today()
     start = (today - dt.timedelta(days=days)).isoformat()
@@ -28,26 +37,26 @@ def _window(app, days: int) -> tuple[list[dict], list[dict]]:
     return [r for r in rows if not is_health_import(r)], [r for r in rows if is_health_import(r)]
 
 
-def _recent(app, days: int) -> list[dict]:
+def _recent(app: App, days: int) -> list[JsonObject]:
     return _window(app, days)[0]
 
 
-def _exercises(app, record: dict) -> list[dict]:
+def _exercises(app: App, record: JsonObject) -> list[Exercise]:
     route, payload = app.api.session_payload(record)
     return session_exercises(app, route, payload, record["trainingId"])["exercises"]
 
 
-def _best_set(exercise: dict) -> dict | None:
+def _best_set(exercise: Exercise) -> SetLog | None:
     sets = [s for s in exercise["setLog"] if s.get("weight") and s.get("reps")]
     return max(sets, key=lambda s: epley(s["weight"], s["reps"])) if sets else None
 
 
-def _lifetime_volume(raw, unit: str):
+def _lifetime_volume(raw: float | None, unit: str) -> float | None:
     # The profile total alone uses pounds on kg accounts. Range/session totals do not.
-    return round(raw / KG_LB_SCALE, 1) if unit == "kg" and type(raw) in (int, float) else raw
+    return round(raw / KG_LB_SCALE, 1) if unit == "kg" and raw is not None and type(raw) in (int, float) else raw
 
 
-def get_athlete_snapshot(app, days: int = 14) -> dict:
+def get_athlete_snapshot(app: App, days: int = 14) -> JsonObject:
     """Everything needed before planning: profile (bodyweight, age, watch), the coaching memory
     (active facts grouped as constraints{hard, soft} / preferences / goals / observations / conflicts,
     preferences, ★preferred / ⊘avoided exercises, owned equipment) and recent sessions, plus
@@ -87,11 +96,11 @@ def get_athlete_snapshot(app, days: int = 14) -> dict:
     }
 
 
-def get_strength_profile(app, limit: int = 15, days: int = 90) -> dict:
+def get_strength_profile(app: App, limit: int = 15, days: int = 90) -> JsonObject:
     """Per movement trained recently: estimated 1RM (Epley) from its best set, that set, and how the
     top weight moved across the window. Scans up to the 10 most recent weighted sessions."""
     rows = [r for r in _recent(app, max(1, int(days))) if (r.get("totalCapacity") or 0) > 0][:MAX_SESSIONS_SCANNED]
-    movements: dict = {}
+    movements: dict[int | str, JsonObject] = {}
     for record in rows:  # newest first
         date = str(record.get("startTime", ""))[:10]
         for exercise in _exercises(app, record):
@@ -122,7 +131,7 @@ def get_strength_profile(app, limit: int = 15, days: int = 90) -> dict:
     return out
 
 
-def _movements(app, record: dict) -> dict:
+def _movements(app: App, record: JsonObject) -> dict[int | str, JsonObject]:
     out = {}
     for exercise in _exercises(app, record):
         out[exercise["groupId"] or exercise["name"]] = {
@@ -133,11 +142,11 @@ def _movements(app, record: dict) -> dict:
     return out
 
 
-def _delta(current, previous):
+def _delta(current: float | None, previous: float | None) -> float | None:
     return round(current - previous, 1) if current is not None and previous is not None else None
 
 
-def compare_sessions(app, training_id: int, previous_training_id: int = 0) -> dict:
+def compare_sessions(app: App, training_id: int, previous_training_id: int = 0) -> JsonObject:
     """Compare a session with an earlier one, per movement: top weight, total reps and volume deltas.
     previous_training_id=0 picks the most recent earlier session that shares a movement.
     Each side includes `personalBests` only where Speediance sent its saved-session flags."""
@@ -173,7 +182,7 @@ def compare_sessions(app, training_id: int, previous_training_id: int = 0) -> di
     return out
 
 
-def _latest_top_set(app, group_id: int) -> dict | None:
+def _latest_top_set(app: App, group_id: int) -> JsonObject | None:
     """The most recent real top set for a movement, read from session detail.
 
     The stat rows are used only to bound the search: each one is a WEEK (dayStr is always
@@ -207,7 +216,7 @@ def _latest_top_set(app, group_id: int) -> dict | None:
     return None
 
 
-def suggest_load(app, reps: int, exercise: str = "", groupId: int = 0, rir: int = 2) -> dict:
+def suggest_load(app: App, reps: int, exercise: str = "", groupId: int = 0, rir: int = 2) -> JsonObject:
     """Suggest a working weight for `reps` reps leaving `rir` reps in reserve, from the movement's most
     recent best set (Epley estimate), falling back to the user's saved load anchor. Reports its basis."""
     if not 1 <= int(reps) <= 30:
@@ -215,7 +224,7 @@ def suggest_load(app, reps: int, exercise: str = "", groupId: int = 0, rir: int 
     if not 0 <= int(rir) <= 5:
         raise ToolError("rir (reps in reserve) must be between 0 and 5.")
     item = resolve_group(app, exercise, groupId)
-    gid = item["groupId"]
+    gid = require_group_id(item)
     anchor = app.memory.preferences()["load_anchors"].get(str(gid))
     out = {"exercise": {"groupId": gid, "name": item["name"]}, "displayUnit": app.api.unit,
            "reps": int(reps), "rir": int(rir), "anchor": anchor}
@@ -239,7 +248,7 @@ def suggest_load(app, reps: int, exercise: str = "", groupId: int = 0, rir: int 
 MAX_BALANCE_SESSIONS = 40
 
 
-def get_muscle_balance(app, days: int = 30) -> dict:
+def get_muscle_balance(app: App, days: int = 30) -> JsonObject:
     """Which muscles the recent training actually loaded, and how balanced it was.
 
     Spreads each weighted set's volume over the muscles the library says a movement works:
@@ -254,7 +263,7 @@ def get_muscle_balance(app, days: int = 30) -> dict:
     days = max(1, min(int(days), 365))
     records = _recent(app, days)[:MAX_BALANCE_SESSIONS]
     index = muscle_index(app.api.library())
-    exercises: list[dict] = []
+    exercises: list[Exercise] = []
     for record in records:
         exercises.extend(_exercises(app, record))
     # Off-machine sets are adapted into the same parsed shape, so they go through the same

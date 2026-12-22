@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 import datetime as dt
+from collections.abc import Callable
+from functools import partial
 
+from ..models import JsonObject
 from ..speediance import health
 from ..speediance.client import AuthExpired, SpeedianceError
 from ._common import parse_date
+from .context import App
 
 MAX_TREND_DAYS = 14
 
 
-def _feed(feeds: dict, name: str, fetch, empty):
+def _feed[T](feeds: dict[str, str], name: str, fetch: Callable[[], T], empty: T) -> T:
     """Fetch one upstream feed and record whether it answered. A failed feed must read as
     'we are blind', never as 'no data' — an expired login still raises so the user is told."""
     try:
@@ -26,13 +30,13 @@ def _feed(feeds: dict, name: str, fetch, empty):
     return data or empty
 
 
-def _recovery_block(app, date: str | None = None) -> dict:
+def _recovery_block(app: App, date: str | None = None) -> JsonObject:
     api = app.api
     day = date or api.today().isoformat()
-    feeds: dict = {}
-    status = health.training_status(_feed(feeds, "trainingStatus", lambda: api.physical_condition(day), {}))
-    standard = _feed(feeds, "sleepStandard", api.sleep_standard, {})
-    night = health.sleep_night(_feed(feeds, "sleep", lambda: api.sleep(day), {}), standard)
+    feeds: dict[str, str] = {}
+    status = health.training_status(_feed(feeds, "trainingStatus", partial(api.physical_condition, day), {}))
+    standard: JsonObject = _feed(feeds, "sleepStandard", api.sleep_standard, {})
+    night = health.sleep_night(_feed(feeds, "sleep", partial(api.sleep, day), {}), standard)
     indicators = health.wellness(_feed(feeds, "wellnessFullDay", api.wellness_full_day, {}),
                                  _feed(feeds, "wellnessOvernight", api.wellness_overnight, {}))
     muscles = health.muscle_recovery(_feed(feeds, "muscleFatigue", api.muscle_fatigue, []),
@@ -56,7 +60,7 @@ def _recovery_block(app, date: str | None = None) -> dict:
     return out
 
 
-def get_recovery(app, date: str = "") -> dict:
+def get_recovery(app: App, date: str = "") -> JsonObject:
     """Readiness for one day (default today): how recovered the user is before training.
 
     - trainingStatus: Speediance's physical-condition model. fitness = long-window load, fatigue =
@@ -79,7 +83,7 @@ def get_recovery(app, date: str = "") -> dict:
     return _recovery_block(app, day)
 
 
-def get_readiness_trend(app, days: int = 7) -> dict:
+def get_readiness_trend(app: App, days: int = 7) -> JsonObject:
     """Day-by-day trainingStatus and sleep for the last `days` days (max 14), oldest first — for
     questions like "how has my recovery been this week?" or spotting a run of poor sleep before a
     hard block. One request per day per feed, so keep the window short."""
@@ -89,9 +93,9 @@ def get_readiness_trend(app, days: int = 7) -> dict:
     rows = []
     for offset in range(days - 1, -1, -1):
         day = (today - dt.timedelta(days=offset)).isoformat()
-        feeds: dict = {}
-        status = health.training_status(_feed(feeds, "trainingStatus", lambda: api.physical_condition(day), {}))
-        night = health.sleep_night(_feed(feeds, "sleep", lambda: api.sleep(day), {}))
+        feeds: dict[str, str] = {}
+        status = health.training_status(_feed(feeds, "trainingStatus", partial(api.physical_condition, day), {}))
+        night = health.sleep_night(_feed(feeds, "sleep", partial(api.sleep, day), {}))
         rows.append({
             "date": day,
             "conditionScore": status and status["conditionScore"],
@@ -109,11 +113,11 @@ def get_readiness_trend(app, days: int = 7) -> dict:
             "note": "sleep on a date is the night that ended that morning. null = no data for that day."}
 
 
-def get_body_metrics(app) -> dict:
+def get_body_metrics(app: App) -> JsonObject:
     """Latest body composition (weight, body fat %, BMI, lean mass, FFMI, VO2max where the phone
     synced them) and the app's scores: cardioFitness (CRF), strengthScore, and bodyAge against the
     user's actual age. A missing score means it hasn't been calculated — not that it is low."""
-    feeds: dict = {}
+    feeds: dict[str, str] = {}
     body = health.body_metrics(_feed(feeds, "bodyMetrics", app.api.body_metrics, {}))
     scores = health.scores(_feed(feeds, "scores", app.api.health_scores, {}))
     return {"displayUnit": app.api.unit, "body": body, "scores": scores, "feeds": feeds}

@@ -5,9 +5,10 @@ from __future__ import annotations
 from mcp.server.mcpserver.exceptions import ToolError
 
 from ..speediance.client import AuthExpired, LoginFailed, SpeedianceError
+from .context import App
 
 
-def translate(exc: BaseException, app) -> ToolError:
+def translate(exc: BaseException, app: App) -> ToolError:
     if isinstance(exc, ToolError):
         return exc
     if isinstance(exc, (AuthExpired, LoginFailed)):

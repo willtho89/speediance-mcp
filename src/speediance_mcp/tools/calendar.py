@@ -6,21 +6,23 @@ from typing import Annotated
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
+from ..models import JsonObject
 from ..speediance.api import CatalogPageError
 from ..speediance.client import AuthExpired, SpeedianceError
 from ._common import parse_date
+from .context import App
 from .workouts import _row_by_code
 
 
-def _reserve(app, date: str, code: str, status: int) -> dict:
+def _reserve(app: App, date: str, code: str, status: int) -> JsonObject:
     date = parse_date(date)
     row = _row_by_code(app, code)
     app.api.reserve(date, row["code"], status)
     return {"date": date, "code": row["code"], "name": row.get("name")}
 
 
-def _booked_courses(app, date: str) -> list[dict]:
-    bookings = []
+def _booked_courses(app: App, date: str) -> list[JsonObject]:
+    bookings: list[JsonObject] = []
     for day in app.api.calendar(date[:7], require_list=True):
         try:
             day_text = day["date"]
@@ -39,7 +41,7 @@ def _booked_courses(app, date: str) -> list[dict]:
     return bookings
 
 
-def _reserve_course(app, date: str, code: str, add: bool) -> dict:
+def _reserve_course(app: App, date: str, code: str, add: bool) -> JsonObject:
     date = parse_date(date)
     if add:
         try:
@@ -69,7 +71,7 @@ def _reserve_course(app, date: str, code: str, add: bool) -> dict:
     return {"date": date, "courseCode": code, "name": name, "verified": present == add}
 
 
-def _change_reservation(app, date: str, code: str | None, course_code: str | None, add: bool) -> dict:
+def _change_reservation(app: App, date: str, code: str | None, course_code: str | None, add: bool) -> JsonObject:
     if course_code is not None:
         if code is not None or not isinstance(course_code, str) or not course_code.strip():
             raise ToolError("Pass exactly one nonblank selector: `code` or `course_code`.")
@@ -81,8 +83,8 @@ def _change_reservation(app, date: str, code: str | None, course_code: str | Non
     return {("scheduled" if add else "unscheduled"): True, **reservation}
 
 
-def schedule_workout(app, date: str, code: str | None = None, add: bool = True,
-                     course_code: str | None = None) -> dict:
+def schedule_workout(app: App, date: str, code: str | None = None, add: bool = True,
+                     course_code: str | None = None) -> JsonObject:
     """Book a workout on a day (YYYY-MM-DD), or remove it with add=false. Pass exactly one
     selector: `code` from list_my_workouts or `course_code` (courseCode from browse_programs).
     Only book or remove a course when requested. For courses, check `verified` after the change.
@@ -90,38 +92,38 @@ def schedule_workout(app, date: str, code: str | None = None, add: bool = True,
     return _change_reservation(app, date, code, course_code, add)
 
 
-def unschedule_workout(app, date: str, code: str | None = None, course_code: str | None = None) -> dict:
+def unschedule_workout(app: App, date: str, code: str | None = None, course_code: str | None = None) -> JsonObject:
     """Remove a booking from a day (YYYY-MM-DD). Use its template `code` or the official
     course `code` from get_calendar as `course_code`, not both. For courses, check `verified`.
     """
     return _change_reservation(app, date, code, course_code, False)
 
 
-def _scalars(record: dict) -> dict:
+def _scalars(record: JsonObject) -> JsonObject:
     return {k: v for k, v in record.items() if not isinstance(v, (dict, list)) and v not in (None, "")}
 
 
-def _names(items: list) -> list:
+def _names(items: list[object]) -> list[str | int | None]:
     return [i.get("name") or i.get("title") or i.get("id") for i in items[:50] if isinstance(i, dict)]
 
 
-def _dict_rows(items: object) -> list[dict]:
+def _dict_rows(items: object) -> list[JsonObject]:
     return [row for row in items if isinstance(row, dict)] if isinstance(items, list) else []
 
 
-def _categories(course: dict) -> list[str]:
+def _categories(course: JsonObject) -> list[str]:
     return [name for row in _dict_rows(course.get("categoryList"))
             if isinstance(name := row.get("categoryName"), str) and name]
 
 
-def _course_row(c: dict) -> dict:
+def _course_row(c: JsonObject) -> JsonObject:
     cid = c.get("id")
     return {"courseCode": c.get("code"), "courseId": cid if type(cid) is int and cid > 0 else None,
             "title": c.get("courseTitle"), "minutes": c.get("durationMinute"),
             "difficulty": c.get("difficultyId")}
 
 
-def _schedule(program: dict) -> list[dict]:
+def _schedule(program: JsonObject) -> list[JsonObject]:
     weeks = program.get("exclusivePlanWeekList")
     if not isinstance(weeks, list):
         return []
@@ -135,9 +137,9 @@ def _next_offset(count: int, end: int) -> int | None:
     return end if end < count else None
 
 
-def browse_programs(app, query: str = "", program_id: int = 0,
+def browse_programs(app: App, query: str = "", program_id: int = 0,
                     offset: Annotated[int, Field(strict=True, ge=0)] = 0,
-                    limit: Annotated[int, Field(strict=True, ge=1, le=100)] = 50) -> dict:
+                    limit: Annotated[int, Field(strict=True, ge=1, le=100)] = 50) -> JsonObject:
     """Browse official programs and, with a search query, courses by title, category or exact courseCode.
 
     In list mode, offset is zero-based and limit is 1–100 per list (default 50).

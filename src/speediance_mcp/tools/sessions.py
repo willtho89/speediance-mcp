@@ -3,23 +3,27 @@ from __future__ import annotations
 import datetime as dt
 from typing import Annotated, TypedDict
 
+from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
-from ..models import JsonObject
-from .context import App
-
-from mcp.server.mcpserver.exceptions import ToolError
-
+from ..models import Exercise, JsonObject
+from ..speediance import offmachine as offmachine_adapt
 from ..speediance.api import PLAN_CALENDAR_TYPES, SessionNotFound
 from ..speediance.client import SpeedianceError
-from ..speediance import offmachine as offmachine_adapt
 from ..speediance.parsing import (
-    derive_cardio_stats, downsample, find_uuid, heart_rate_values, intervals_from, is_cardio,
-    rowing_telemetry, session_uuid,
+    derive_cardio_stats,
+    downsample,
+    find_uuid,
+    heart_rate_values,
+    intervals_from,
+    is_cardio,
+    rowing_telemetry,
+    session_uuid,
 )
 from ..speediance.routes import FREE_ROUTE, MANUAL_TYPE
 from ..speediance.writes import MODE_NAMES
 from ._common import is_health_import, other_activity, parse_date, parse_month, session_exercises
+from .context import App
 
 ROWING_GAP_NOTE = ("No per-interval detail for this session: it has no rowing telemetry and isn't a "
                    "guided cardio session, so only the totals above are available.")
@@ -29,7 +33,7 @@ MODE_HINT_NOTE = ("modeHint comes from the source template's likely post-session
                   "from the session telemetry. The overload amount is not recorded.")
 
 
-def _calendar_open_with(entry: dict) -> dict | None:
+def _calendar_open_with(entry: JsonObject) -> JsonObject | None:
     if entry.get("isFinish") == 1 and entry.get("trainingId"):
         return {"tool": "get_session_detail", "training_id": entry["trainingId"]}
     course_id = entry.get("courseId")
@@ -44,7 +48,7 @@ def _calendar_open_with(entry: dict) -> dict | None:
     return None
 
 
-def get_calendar(app, month: str) -> dict:
+def get_calendar(app: App, month: str) -> JsonObject:
     """What's scheduled and trained in a month (`month` = 'YYYY-MM'). Each day carries its
     trainingPlanList. The raw calendar feed hides completed custom-template sessions, so completed
     sessions from the history feed are merged in with source:"history"; pass their trainingId to
@@ -56,7 +60,7 @@ def get_calendar(app, month: str) -> dict:
     Speediance only holds what the phone synced; other sources (e.g. a wellness app) may have more."""
     month, first, last = parse_month(month)
     days = [d for d in app.api.calendar(month) if isinstance(d, dict) and d.get("date")]
-    by_date = {d.get("date"): d for d in days}
+    by_date = {d["date"]: d for d in days}
     for record in app.api.history(first, last):
         date = str(record.get("startTime", ""))[:10]
         if is_health_import(record):
@@ -79,11 +83,11 @@ def get_calendar(app, month: str) -> dict:
     return {"month": month, "displayUnit": app.api.unit, "days": [by_date[k] for k in sorted(by_date) if k]}
 
 
-def _heart_rate_present(exercises: list[dict]) -> bool:
+def _heart_rate_present(exercises: list[Exercise]) -> bool:
     return any(entry.get("maxHeartRate") for ex in exercises for entry in ex["setLog"])
 
 
-def get_session_detail(app, training_id: int, type: int = 0) -> dict:
+def get_session_detail(app: App, training_id: int, type: int = 0) -> JsonObject:
     """The actual per-exercise log — sets, reps and weight per movement — for ONE completed session.
     `type` is optional and advisory: the session type is always resolved from this account's own
     history, so only sessions you own can be read. resolvedType:false means the id isn't in your
@@ -136,10 +140,10 @@ def get_session_detail(app, training_id: int, type: int = 0) -> dict:
            "sessionType": record.get("type"), "displayUnit": app.api.unit,
            "exercises": parsed["exercises"], "warnings": parsed["warnings"],
            "heartRateAvailable": bool(find_uuid(route, payload)) and _heart_rate_present(parsed["exercises"])}
-    if any("personalBests" in ex for ex in out["exercises"]):
+    if any("personalBests" in ex for ex in parsed["exercises"]):
         out["personalBests"] = [{"exercise": ex["name"], "kinds": ex["personalBests"]}
-                                for ex in out["exercises"] if ex.get("personalBests")]
-    if route == "cttTrainingInfoDetail" and _add_mode_hints(app, record, out["exercises"]):
+                                for ex in parsed["exercises"] if ex.get("personalBests")]
+    if route == "cttTrainingInfoDetail" and _add_mode_hints(app, record, parsed["exercises"]):
         out["modeHintNote"] = MODE_HINT_NOTE
     if isinstance(payload, dict) and payload.get("showHeartGraph") and find_uuid(route, payload):
         out["heartRateAvailable"] = True
@@ -162,14 +166,14 @@ def get_session_detail(app, training_id: int, type: int = 0) -> dict:
     return out
 
 
-def _session_time(value) -> dt.datetime | None:
+def _session_time(value: object) -> dt.datetime | None:
     try:
         return dt.datetime.strptime(str(value), "%Y-%m-%d %H:%M:%S")
     except ValueError:
         return None
 
 
-def _add_mode_hints(app, record: dict, exercises: list[dict]) -> bool:
+def _add_mode_hints(app: App, record: JsonObject, exercises: list[Exercise]) -> bool:
     template_id = record.get("templateId")
     created, started = _session_time(record.get("createTime")), _session_time(record.get("startTime"))
     if not template_id or not created or not started or not exercises:
@@ -225,13 +229,13 @@ def _add_mode_hints(app, record: dict, exercises: list[dict]) -> bool:
     return hinted
 
 
-def _rowing_present(*sources) -> bool:
+def _rowing_present(*sources: object) -> bool:
     """True when any session payload flags rowing/ski telemetry for this session."""
     return any(source.get("existBoatingSkiDataGraph") is True
                for source in sources if isinstance(source, dict))
 
 
-def get_heart_rate(app, training_id: int) -> dict:
+def get_heart_rate(app: App, training_id: int) -> JsonObject:
     """Second-by-second heart rate for a watch-paired session: average, max, min and a series
     (downsampled to at most 600 points). available:false when no watch recorded it."""
     record = app.api.find_session(training_id)
@@ -249,7 +253,20 @@ def get_heart_rate(app, training_id: int) -> dict:
             "series": downsample(values, HR_POINTS)}
 
 
-def get_training_stats(app, start: str, end: str) -> dict:
+class TrainingStats(TypedDict):
+    start: str
+    end: str
+    displayUnit: str
+    sessions: int
+    strengthSessions: int
+    trainingMinutes: int
+    calories: float
+    volume: float
+    energyKJ: float
+    note: str
+
+
+def get_training_stats(app: App, start: str, end: str) -> TrainingStats:
     """Totals between two dates (YYYY-MM-DD, inclusive): gym sessions, strength sessions, training
     minutes, calories, volume and energy — for questions like "how was my week?"."""
     start = parse_date(start, "start")
@@ -299,8 +316,11 @@ def get_weekly_training_summary(
     first = today - dt.timedelta(weeks=weeks - 1, days=today.weekday())
     buckets: list[list[JsonObject]] = [[] for _ in range(weeks)]
     for record in app.api.history(first.isoformat(), today.isoformat()):
+        timestamp = record.get("startTime")
+        if not isinstance(timestamp, str):
+            continue
         try:
-            day = dt.date.fromisoformat(str(record.get("startTime", ""))[:10])
+            day = dt.date.fromisoformat(timestamp[:10])
         except ValueError:
             continue
         if first <= day <= today:

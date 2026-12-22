@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from .models import JsonObject, LibraryExercise
 from .speediance.parsing import kind_of
 
 
-def accessory_names(catalog: list[dict]) -> dict[int, str]:
+def accessory_names(catalog: list[JsonObject]) -> dict[int, str]:
     """accessory id -> name. Exercises reference the small ids (1 Flat Bench, 4 Barbell, 5 Handles...)."""
     out = {}
     for item in catalog or []:
@@ -16,11 +17,11 @@ def accessory_names(catalog: list[dict]) -> dict[int, str]:
     return out
 
 
-def _ids(csv) -> list[int]:
+def _ids(csv: object) -> list[int]:
     return [int(x) for x in str(csv or "").split(",") if x.strip().isdigit()]
 
 
-def summarize_exercise(raw: dict, names: dict[int, str] | None = None) -> dict:
+def summarize_exercise(raw: JsonObject, names: dict[int, str] | None = None) -> LibraryExercise:
     names = names or {}
     main = raw.get("mainMuscleGroupList") or []
     aux = raw.get("auxiliaryMuscleGroupList") or []
@@ -40,12 +41,12 @@ def summarize_exercise(raw: dict, names: dict[int, str] | None = None) -> dict:
     }
 
 
-def variant_id(raw: dict) -> int | None:
+def variant_id(raw: JsonObject) -> int | None:
     variants = raw.get("actionLibraryList") or []
     return variants[0].get("id") if variants else None
 
 
-def _norm(text) -> str:
+def _norm(text: object) -> str:
     return " ".join(str(text or "").lower().split())
 
 
@@ -55,7 +56,7 @@ def equipment_key(name: str) -> str:
     return "barbell" if key == "barbell bar" else key
 
 
-def resolve_exercise(items: list[dict], name: str) -> tuple[dict | None, list[dict]]:
+def resolve_exercise(items: list[LibraryExercise], name: str) -> tuple[LibraryExercise | None, list[LibraryExercise]]:
     """Exact name, then a unique prefix, then a unique all-words match. Ambiguity returns candidates."""
     query = _norm(name)
     if not query:
@@ -73,18 +74,19 @@ def resolve_exercise(items: list[dict], name: str) -> tuple[dict | None, list[di
     return None, []
 
 
-def filter_exercises(items: list[dict], *, query: str = "", muscle: str = "", category: str = "",
+def filter_exercises(items: list[LibraryExercise], *, query: str = "", muscle: str = "", category: str = "",
                      equipment: str = "", kind: str = "", owned: list[str] | None = None, owned_only: bool = False,
-                     marks: dict | None = None, include_avoided: bool = False, limit: int = 60,
-                     unusable: list[str] | None = None) -> list[dict]:
+                     marks: dict[int, JsonObject] | None = None, include_avoided: bool = False, limit: int = 60,
+                     unusable: list[str] | None = None) -> list[LibraryExercise]:
     marks = marks or {}
     owned_set = {equipment_key(o) for o in (owned or [])}
     # Equipment owned but unusable is worse than unowned: the move looks available.
     unusable_set = {equipment_key(u) for u in (unusable or [])}
     words = _norm(query).split()
-    out = []
+    out: list[LibraryExercise] = []
     for item in items:
-        mark = (marks.get(item["groupId"]) or {}).get("mark")
+        group_id = item["groupId"]
+        mark = marks.get(group_id, {}).get("mark") if group_id is not None else None
         if mark == "avoided" and not include_avoided:
             continue
         if words and not all(w in _norm(item["name"]) for w in words):

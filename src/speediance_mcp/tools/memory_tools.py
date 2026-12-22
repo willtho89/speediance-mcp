@@ -5,11 +5,15 @@ from typing import Annotated
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
+from ..memory import ImportReport
+from ..models import JsonObject
+from .context import App
+
 # Strict so a client's `true` / "7" / 2.5 is rejected at the tool boundary instead of coerced to an int.
 StrictDays = Annotated[int | None, Field(strict=True)]
 
 
-def get_preferences(app) -> dict:
+def get_preferences(app: App) -> JsonObject:
     """The coaching memory: goal, training days, session length, load anchors, owned equipment,
     unusable_equipment (gear they own but CANNOT use — never plan a movement needing it),
     ★preferred / ⊘avoided exercises, and the ACTIVE curated facts grouped as `facts`:
@@ -25,10 +29,10 @@ def get_preferences(app) -> dict:
                                  for g, m in marks.items() if m["mark"] == "avoided"]}
 
 
-def set_preferences(app, goal: str | None = None, training_days: list[str] | None = None,
+def set_preferences(app: App, goal: str | None = None, training_days: list[str] | None = None,
                     session_minutes: int | None = None, load_anchors: dict[str, float | None] | None = None,
                     owned_equipment: list[str] | None = None,
-                    unusable_equipment: list[str] | None = None) -> dict:
+                    unusable_equipment: list[str] | None = None) -> JsonObject:
     """Update structured preferences (only the fields given change). load_anchors maps group_id -> a
     known working weight in displayUnit and is MERGED into the saved anchors (other anchors are kept);
     a weight of null or 0 removes that anchor. owned_equipment is a list of accessory names from
@@ -44,9 +48,9 @@ def set_preferences(app, goal: str | None = None, training_days: list[str] | Non
         raise ToolError(str(exc)) from None
 
 
-def remember_fact(app, text: str, kind: str, category: str, severity: str | None = None,
+def remember_fact(app: App, text: str, kind: str, category: str, severity: str | None = None,
                   scope: str | None = None, supersedes: list[int] | None = None, expires_days: StrictDays = None,
-                  source: str = "inferred") -> dict:
+                  source: str = "inferred") -> JsonObject:
     """Save ONE durable training fact (max 600 characters — split longer ones; nothing is truncated) and
     tell the user you saved it.
     kind: constraint (a rule a workout must obey — needs severity: hard = never violate, soft = avoid if
@@ -67,7 +71,7 @@ def remember_fact(app, text: str, kind: str, category: str, severity: str | None
         raise ToolError(str(exc)) from None
 
 
-def forget_fact(app, id: int) -> dict:  # noqa: A002 — the spec names the parameter `id`
+def forget_fact(app: App, id: int) -> JsonObject:  # noqa: A002 — the spec names the parameter `id`
     """Archive a fact that no longer applies (ids come from get_preferences `facts` or list_facts). It
     stays in list_facts(include_archived=true) but leaves every default read. For a fact that changed,
     prefer remember_fact(..., supersedes=[id]). Forgetting a legacy fact marks it reviewed."""
@@ -81,7 +85,9 @@ def forget_fact(app, id: int) -> dict:  # noqa: A002 — the spec names the para
         raise ToolError(str(exc)) from None
 
 
-def list_facts(app, kind: str | None = None, category: str | None = None, include_archived: bool = False) -> dict:
+def list_facts(
+    app: App, kind: str | None = None, category: str | None = None, include_archived: bool = False
+) -> JsonObject:
     """The audit surface for the curated facts, oldest first, with each fact's status, supersedes /
     supersededBy chain, source and legacy flag. Default: active facts only. include_archived=true returns
     the full history (superseded, forgotten, expired and legacy facts). Filter by kind (constraint |
@@ -93,7 +99,7 @@ def list_facts(app, kind: str | None = None, category: str | None = None, includ
     return {"count": len(facts), "facts": facts}
 
 
-def import_facts(app, facts: list[dict], dry_run: bool = False) -> dict:
+def import_facts(app: App, facts: list[JsonObject], dry_run: bool = False) -> ImportReport:
     """Bulk-save facts (up to 200), e.g. to curate the legacy facts. Each item is an object with the same
     fields as remember_fact: text, kind, category, and optional severity, scope, supersedes, expires_days,
     source. Every single-write rule applies to every item, in order (an item is also deduped against items

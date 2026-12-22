@@ -12,10 +12,15 @@ from __future__ import annotations
 import json
 import secrets
 import time
-from typing import Callable
+from collections.abc import Callable
 
 from mcp.server.auth.provider import (
-    AccessToken, AuthorizationCode, AuthorizationParams, RefreshToken, RegistrationError, TokenError,
+    AccessToken,
+    AuthorizationCode,
+    AuthorizationParams,
+    RefreshToken,
+    RegistrationError,
+    TokenError,
     construct_redirect_uri,
 )
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
@@ -37,7 +42,7 @@ _LOOPBACK_HOSTS = ("localhost", "127.0.0.1")
 
 class SpeedianceOAuthProvider:
     def __init__(self, store: OAuthStore, public_url: str, *, clock: Callable[[], float] = time.time,
-                 allowed_redirect_hosts: tuple[str, ...] = DEFAULT_REDIRECT_HOSTS):
+                 allowed_redirect_hosts: tuple[str, ...] = DEFAULT_REDIRECT_HOSTS) -> None:
         self.store = store
         self.public_url = public_url.rstrip("/")
         self._clock = clock

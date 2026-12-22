@@ -50,7 +50,7 @@ class ParsedSession(TypedDict):
 
 
 class LibraryExercise(TypedDict):
-    groupId: int
+    groupId: int | None
     name: str
     category: str
     bodyParts: list[str]

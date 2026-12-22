@@ -7,12 +7,14 @@ The SDK serves the OAuth endpoints; our provider, sign-in page and store supply 
 from __future__ import annotations
 
 import time
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
-from typing import Callable, Iterable
 from urllib.parse import urlparse
 
+from httpx2 import BaseTransport
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.transport_security import TransportSecuritySettings
+from starlette.applications import Starlette
 
 from .config import save_credentials
 from .oauth import DEFAULT_REDIRECT_HOSTS, SpeedianceOAuthProvider
@@ -20,9 +22,10 @@ from .oauth_store import OAuthStore
 from .server import build_server
 from .signin import LoginGate, sign_in_handlers
 from .speediance.client import NotSignedIn, SpeedianceClient
+from .tools.context import App
 
 
-def speediance_verifier(app, transport=None) -> Callable[[str, str], None]:
+def speediance_verifier(app: App, transport: BaseTransport | None = None) -> Callable[[str, str], None]:
     """Verify a sign-in by logging in to Speediance with the deployment's stored settings.
 
     A successful login also refreshes the stored Speediance token (spec §4.2), which is also what
@@ -44,10 +47,10 @@ def speediance_verifier(app, transport=None) -> Callable[[str, str], None]:
     return verify
 
 
-def build_remote_app(app, public_url: str, *, verify: Callable[[str, str], None] | None = None,
+def build_remote_app(app: App, public_url: str, *, verify: Callable[[str, str], None] | None = None,
                      clock: Callable[[], float] = time.time,
                      allowed_redirect_hosts: Iterable[str] | None = None,
-                     allowed_tools: Iterable[str] | None = None):
+                     allowed_tools: Iterable[str] | None = None) -> Starlette:
     parsed = urlparse(public_url)
     if parsed.scheme != "https" or not parsed.netloc:
         raise ValueError("--public-url must be the https:// address clients use, e.g. https://mcp.example.com")
@@ -70,13 +73,15 @@ def build_remote_app(app, public_url: str, *, verify: Callable[[str, str], None]
             app,
             allowed_tools=allowed_tools,
             auth_server_provider=provider,
-            auth=AuthSettings(
-                issuer_url=public_url,
-                resource_server_url=f"{public_url}/mcp",
-                client_registration_options=ClientRegistrationOptions(enabled=True),
-                revocation_options=RevocationOptions(enabled=True),
-                validate_token_resource=False,
-            ),
+            # Let the SDK validate URL strings. Constructing AnyHttpUrl first adds a
+            # trailing slash to the issuer, which changes its exact OAuth identity.
+            auth=AuthSettings.model_validate({
+                "issuer_url": public_url,
+                "resource_server_url": f"{public_url}/mcp",
+                "client_registration_options": ClientRegistrationOptions(enabled=True),
+                "revocation_options": RevocationOptions(enabled=True),
+                "validate_token_resource": False,
+            }),
         )
     except Exception:
         store.close()
@@ -93,10 +98,10 @@ def build_remote_app(app, public_url: str, *, verify: Callable[[str, str], None]
     sdk_lifespan = asgi.router.lifespan_context
 
     @asynccontextmanager
-    async def lifespan(starlette_app):
+    async def lifespan(starlette_app: Starlette) -> AsyncIterator[Mapping[str, object]]:
         try:
             async with sdk_lifespan(starlette_app) as state:
-                yield state
+                yield state if state is not None else {}
         finally:
             store.close()
 

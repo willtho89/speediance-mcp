@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Mapping
 
 APP_NAME = "speediance-mcp"
 HOME_ENV = "SPEEDIANCE_MCP_HOME"

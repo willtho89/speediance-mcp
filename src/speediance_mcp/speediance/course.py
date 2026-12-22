@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 
+from ..models import JsonObject
 from .parsing import kind_of
 
 
@@ -22,7 +24,7 @@ def _whole(value: object) -> int | None:
     return int(number) if number is not None and float(number).is_integer() else None
 
 
-def _column(value: object) -> list:
+def _column(value: object) -> Sequence[object]:
     if isinstance(value, str):
         return value.split(",") if value.strip() else []
     if isinstance(value, list):
@@ -30,11 +32,11 @@ def _column(value: object) -> list:
     return [value] if type(value) in (int, float) else []
 
 
-def _at(column: list, index: int):
+def _at(column: Sequence[object], index: int) -> object:
     return column[index] if index < len(column) else None
 
 
-def _sets(action: dict, kind: str | None) -> list[dict]:
+def _sets(action: JsonObject, kind: str | None) -> list[JsonObject]:
     counts = _column(action.get("setsAndReps"))
     weights = _column(action.get("weights"))
     rests = _column(action.get("breakTime2")) or _column(action.get("breakTime"))
@@ -55,17 +57,17 @@ def _sets(action: dict, kind: str | None) -> list[dict]:
     return rows
 
 
-def course_actions(detail: dict) -> list[dict]:
+def course_actions(detail: JsonObject) -> list[JsonObject]:
     rows = detail.get("actionLibraryList")
     return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
 
 
-def group_id(action: dict) -> int | None:
+def group_id(action: JsonObject) -> int | None:
     gid = action.get("groupId")
     return gid if type(gid) is int and gid > 0 else None
 
 
-def read_course(detail: dict, actions: list[dict], groups: list[dict]) -> dict:
+def read_course(detail: JsonObject, actions: list[JsonObject], groups: list[JsonObject]) -> JsonObject:
     """Use course action order and the matching library group, not the action's id or countType."""
     kinds = {group["id"]: kind_of(group) for group in groups if type(group.get("id")) is int
              and (type(group.get("completionMethod")) is int or group.get("dataStatType") == 6)}

@@ -10,8 +10,33 @@ import secrets
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
+from typing import TypedDict
+
+
+class PendingLogin(TypedDict):
+    client_id: str
+    params_json: str
+    csrf: str
+
+
+class StoredCode(TypedDict):
+    client_id: str
+    data_json: str
+    expires_at: float
+
+
+class StoredToken(TypedDict):
+    kind: str
+    client_id: str
+    family: str
+    scopes: list[str]
+    resource: str | None
+    expires_at: float
+    used: bool
+    revoked: bool
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS clients (client_id TEXT PRIMARY KEY, info_json TEXT NOT NULL, created_at REAL);
@@ -49,7 +74,7 @@ def digest(value: str) -> str:
 
 
 class OAuthStore:
-    def __init__(self, path: Path, *, clock: Callable[[], float] = time.time):
+    def __init__(self, path: Path, *, clock: Callable[[], float] = time.time) -> None:
         self._clock = clock
         self._lock = threading.Lock()
         # Create file with owner-only perms before sqlite3.connect to prevent default perms window
@@ -104,7 +129,7 @@ class OAuthStore:
                              "VALUES (?, ?, ?, ?, ?)", (request_id, client_id, params_json, csrf, now + ttl))
         return request_id, csrf
 
-    def get_pending(self, request_id: str) -> dict | None:
+    def get_pending(self, request_id: str) -> PendingLogin | None:
         with self._lock:
             row = self._db.execute("SELECT client_id, params_json, csrf, expires_at FROM pending "
                                    "WHERE request_id = ?", (request_id,)).fetchone()
@@ -112,7 +137,7 @@ class OAuthStore:
             return None
         return {"client_id": row["client_id"], "params_json": row["params_json"], "csrf": row["csrf"]}
 
-    def pop_pending(self, request_id: str) -> dict | None:
+    def pop_pending(self, request_id: str) -> PendingLogin | None:
         with self._lock, self._db:
             row = self._db.execute("SELECT client_id, params_json, csrf, expires_at FROM pending "
                                    "WHERE request_id = ?", (request_id,)).fetchone()
@@ -129,7 +154,7 @@ class OAuthStore:
                              (digest(code), client_id, data_json, self._clock() + ttl))
         return code
 
-    def get_code(self, code: str) -> dict | None:
+    def get_code(self, code: str) -> StoredCode | None:
         with self._lock:
             row = self._db.execute("SELECT client_id, data_json, expires_at FROM codes WHERE code_hash = ?",
                                    (digest(code),)).fetchone()
@@ -155,7 +180,7 @@ class OAuthStore:
                 (digest(token), kind, client_id, family, json.dumps(list(scopes)), resource, self._clock() + ttl, 1 if is_revoked else 0))
         return token
 
-    def token_row(self, token: str) -> dict | None:
+    def token_row(self, token: str) -> StoredToken | None:
         with self._lock:
             row = self._db.execute("SELECT * FROM tokens WHERE token_hash = ?", (digest(token),)).fetchone()
         if row is None:

@@ -3,14 +3,17 @@ from __future__ import annotations
 from mcp.server.mcpserver.exceptions import ToolError
 
 from ..library import accessory_names, equipment_key, filter_exercises, summarize_exercise
+from ..memory import Preferences
+from ..models import JsonObject
 from ..speediance.client import DEFAULT_LANGUAGE, AuthExpired, NotFound, SpeedianceError
-from ._common import AmbiguousExercise, library_items, resolve_group
+from ._common import AmbiguousExercise, library_items, require_group_id, resolve_group
+from .context import App
 
 MAX_HISTORY = 500
 LIST_FIELDS = ("groupId", "name", "category", "bodyParts", "muscles", "equipment", "unilateral", "kind", "mark")
 
 
-def _equipment_preferences(app, language: str, preferences: dict) -> tuple[set[int], set[int]]:
+def _equipment_preferences(app: App, language: str, preferences: Preferences) -> tuple[set[int], set[int]]:
     """Resolve localized and legacy English equipment names to the catalog's stable IDs."""
     try:
         local = accessory_names(app.api.accessories(language=language))
@@ -41,8 +44,17 @@ def _equipment_preferences(app, language: str, preferences: dict) -> tuple[set[i
             {gear_id for name in unusable_names for gear_id in aliases[equipment_key(name)]})
 
 
-def list_exercises(app, query: str = "", muscle: str = "", category: str = "", equipment: str = "",
-                   kind: str = "", owned_only: bool = False, include_avoided: bool = False, limit: int = 60) -> dict:
+def list_exercises(
+    app: App,
+    query: str = "",
+    muscle: str = "",
+    category: str = "",
+    equipment: str = "",
+    kind: str = "",
+    owned_only: bool = False,
+    include_avoided: bool = False,
+    limit: int = 60,
+) -> JsonObject:
     """Search the Speediance exercise library. Filters: name words (`query`), body part or muscle
     (`muscle`, e.g. "chest", "biceps"), library tab (`category`), equipment name, `kind`
     ("reps", "timed" or "level" for Vita), and
@@ -74,10 +86,10 @@ def list_exercises(app, query: str = "", muscle: str = "", category: str = "", e
                             kind=kind, owned=owned, owned_only=owned_only, marks=marks, include_avoided=include_avoided,
                             limit=max(1, min(int(limit), 200)), unusable=unusable)
     return {"count": len(rows), "displayUnit": app.api.unit,
-            "exercises": [{k: row[k] for k in LIST_FIELDS} for row in rows]}
+            "exercises": [{k: row.get(k) for k in LIST_FIELDS} for row in rows]}
 
 
-def get_exercise(app, group_id: int) -> dict:
+def get_exercise(app: App, group_id: int) -> JsonObject:
     """One movement's details: muscles, equipment, whether it's unilateral (one side at a time —
     matters when building workouts), form description and cues, image and video."""
     try:
@@ -86,7 +98,7 @@ def get_exercise(app, group_id: int) -> dict:
         raw = None
     if not raw:
         raise ToolError(f"No exercise with group_id {group_id}.")
-    item = summarize_exercise(raw, accessory_names(app.api.accessories()))
+    item = dict(summarize_exercise(raw, accessory_names(app.api.accessories())))
     variants = raw.get("actionLibraryList") or []
     item.pop("equipmentIds")
     return {**item,
@@ -97,7 +109,7 @@ def get_exercise(app, group_id: int) -> dict:
             "mark": (app.memory.marks().get(int(group_id)) or {}).get("mark")}
 
 
-def mark_exercise(app, mark: str, group_id: int = 0, name: str = "", reason: str = "") -> dict:
+def mark_exercise(app: App, mark: str, group_id: int = 0, name: str = "", reason: str = "") -> JsonObject:
     """Mark a movement ★preferred, ⊘avoided, or clear it ("none"). Identify it by group_id, or by
     `name` when you have no id (an ambiguous name marks nothing and lists candidates). Use when the
     user makes a LASTING per-exercise preference clear (it always hurts / they love it). Avoided moves
@@ -107,12 +119,12 @@ def mark_exercise(app, mark: str, group_id: int = 0, name: str = "", reason: str
         raise ToolError("mark must be 'preferred', 'avoided' or 'none'.")
     item = resolve_group(app, name, group_id)
     try:
-        return app.memory.mark_exercise(item["groupId"], mark, item["name"], reason)
+        return app.memory.mark_exercise(require_group_id(item), mark, item["name"], reason)
     except ValueError as exc:
         raise ToolError(str(exc)) from None
 
 
-def list_accessories(app) -> dict:
+def list_accessories(app: App) -> JsonObject:
     """Speediance's accessory catalog (bars, handles, rope, benches, AeroRow...), deduplicated by name,
     each flagged `owned` and `usable`. Save what the user owns with set_preferences(owned_equipment=[names])."""
     preferences = app.memory.preferences()
@@ -122,7 +134,7 @@ def list_accessories(app) -> dict:
     match_ids = bool(unusable or (language != DEFAULT_LANGUAGE and owned))
     if match_ids:
         owned_ids, unusable_ids = _equipment_preferences(app, language, preferences)
-    by_name: dict[str, dict] = {}
+    by_name: dict[str, JsonObject] = {}
     for item in app.api.accessories(language=language):
         name = str(item.get("name", "")).strip()
         if not name:
@@ -143,7 +155,7 @@ def list_accessories(app) -> dict:
                     "those movements are hidden everywhere and must never be planned."}
 
 
-def get_exercise_history(app, exercise: str = "", groupId: int = 0, limit: int = 50) -> dict:
+def get_exercise_history(app: App, exercise: str = "", groupId: int = 0, limit: int = 50) -> JsonObject:
     """The long-run trend for ONE movement, oldest -> newest: the "how is my bench press going?" tool.
     Give the name as the user says it, or a groupId. If several exercises match, nothing is fetched and
     the reply is {needsPick:true, matches:[...]} — ask which one.
@@ -158,7 +170,7 @@ def get_exercise_history(app, exercise: str = "", groupId: int = 0, limit: int =
         item = resolve_group(app, exercise, groupId)
     except AmbiguousExercise as exc:
         return {"needsPick": True, "matches": exc.matches}
-    rows = sorted(app.api.exercise_stats(item["groupId"], max_weeks=max(1, min(int(limit), MAX_HISTORY))),
+    rows = sorted(app.api.exercise_stats(require_group_id(item), max_weeks=max(1, min(int(limit), MAX_HISTORY))),
                   key=lambda r: str(r.get("dayStr", "")))
     weeks = []
     for row in rows:
@@ -168,7 +180,7 @@ def get_exercise_history(app, exercise: str = "", groupId: int = 0, limit: int =
             entry["minWeight"] = row.get("minWeight")
         weeks.append(entry)
     head = {"exercise": {"groupId": item["groupId"], "name": item["name"],
-                         "muscle": (item["muscles"] or [None])[0], "equipment": item["equipment"],
+                         "muscle": next(iter(item["muscles"]), None), "equipment": item["equipment"],
                          "kind": item["kind"]},
             "displayUnit": app.api.unit, "source": "userActionStatPage", "granularity": "week"}
     if not weeks:

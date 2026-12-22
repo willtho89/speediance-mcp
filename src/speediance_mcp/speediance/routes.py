@@ -29,7 +29,9 @@ SUMMARY_ROUTES = {"cttTrainingInfoDetail": "cttTrainingInfo",
                   "courseTrainingInfoDetail": "courseTrainingInfo"}
 
 
-def routes_to_try(session_type) -> tuple[str, ...]:
+def routes_to_try(session_type: int | str | None) -> tuple[str, ...]:
+    if session_type is None:
+        return ALL_DETAIL_ROUTES
     try:
         route = DETAIL_ROUTES.get(int(session_type))
     except (TypeError, ValueError):
@@ -37,5 +39,5 @@ def routes_to_try(session_type) -> tuple[str, ...]:
     return (route,) if route else ALL_DETAIL_ROUTES
 
 
-def detail_path(route: str, training_id) -> str:
+def detail_path(route: str, training_id: int | str) -> str:
     return f"/api/app/trainingInfo/{route}/{int(training_id)}"
