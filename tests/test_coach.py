@@ -683,6 +683,30 @@ class TestJobs(unittest.TestCase):
                     else:
                         self.assert_no_posts(fake)
 
+    def test_conflicting_source_dates_block_status_and_writes_even_outside_target_window(self):
+        from speediance_mcp.coach import jobs
+
+        for derive, after in ((False, False), (True, False), (True, True)):
+            for other in (5000, 5010):
+                with self.subTest(derive=derive, after=after, other=other):
+                    app, fake, settings, today, history, store = self.followup_fixture(derive=derive)
+                    fake.routes["GET", fx.HISTORY_PATH] = fx.history_route(history)
+                    month = fake.routes["GET", MONTH_PATH]
+                    def calendar(req, month=month, store=store, after=after, other=other):
+                        rows = month(req)
+                        if req.url.params["date"] == "2026-08" and (not after or store.posts):
+                            plan = {"trainingId": other, "type": 3, "isFinish": 1, "startTime": "2026-08-30T11:00Z"}
+                            rows.append({"date": "2026-08-30", "trainingPlanList": [plan]})
+                        return rows
+                    fake.routes["GET", MONTH_PATH] = calendar
+                    followup.run(app, noon(today), settings, {}, lambda _: None)
+                    valid = other != 5000
+                    self.assertEqual(len(store.posts), int(derive and (valid or after)))
+                    self.assertEqual(len(fake.calls("POST", fx.RESERVE_PATH)), int(valid))
+                    for day in ("2026-08-30", "2026-08-31"):
+                        self.assertEqual(jobs.run(app, settings, "status", day), "yes" if valid else "unknown")
+                    self.assertEqual(len(tools.get_calendar(app, "2026-08")["days"]), 2 if valid else 0)
+
     def test_conflicting_calendar_times_cannot_confirm_the_same_session(self):
         from speediance_mcp.coach import jobs
 

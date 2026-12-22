@@ -53,12 +53,16 @@ def finished(records: list[tuple[datetime, JsonObject]], settings: Jobs, now: da
     return max(candidates, default=None)
 
 
-def entries(api: SpeedianceAPI, day: date, last: date) -> Iterator[tuple[date, list[JsonObject]]]:
+def entries(api: SpeedianceAPI, source: Source, last: date) -> Iterator[tuple[date, list[JsonObject]]]:
+    day = source.day
     months: dict[str, dict[str, JsonObject]] = {}
     while day <= last:
         month = day.strftime("%Y-%m")
         if month not in months:
             months[month] = calendar.checked_month(api, month)
+            if any(text != str(source.day) and positive_id(plan.get("trainingId")) == source.ident
+                   for text, entry in months[month].items() for plan in entry["trainingPlanList"]):
+                raise ValueError("Calendar and history disagree on the source training day.")
         row = months[month].get(str(day))
         if row is None:
             raise ValueError("Incomplete calendar.")
@@ -194,7 +198,7 @@ def run(app: App, now: datetime, settings: Jobs, state: JsonObject, save: Callab
     def occupied() -> bool:
         # The source can disappear or be reclassified between the two writes.
         try:
-            for when, plans in entries(app.api, day, target):
+            for when, plans in entries(app.api, source, target):
                 if when == day:
                     matching = [p for p in plans if positive_id(p.get("trainingId")) == ident]
                     if len(matching) > 1:

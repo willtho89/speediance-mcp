@@ -1,6 +1,7 @@
 """Validate completion evidence before exposing or acting on a training session."""
 from __future__ import annotations
 
+from calendar import monthrange
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
 
@@ -58,7 +59,7 @@ def session_times(
     return start, end
 
 
-def history(api: SpeedianceAPI, first: date, last: date, zone: tzinfo) -> Iterator[tuple[datetime, JsonObject]]:
+def _buffered_history(api: SpeedianceAPI, first: date, last: date, zone: tzinfo) -> Iterator[tuple[datetime, JsonObject]]:
     # A timestamp with an offset can fall on a different local date than the feed's date filter.
     for row in api.history(str(first - DAY), str(last + DAY), require_list=True):
         if "belongUserHealth" in row and calendar.reservation_flag(row["belongUserHealth"]):
@@ -66,6 +67,15 @@ def history(api: SpeedianceAPI, first: date, last: date, zone: tzinfo) -> Iterat
         start = _timestamp(row.get("startTime"))
         if start.tzinfo is not None:
             start = start.astimezone(zone)
+        yield start, row
+
+
+def history(api: SpeedianceAPI, first: date, last: date, zone: tzinfo) -> Iterator[tuple[datetime, JsonObject]]:
+    dates: dict[int, date] = {}
+    for start, row in _buffered_history(api, first, last, zone):
+        ident = positive_id(row.get("trainingId"))
+        if ident and dates.setdefault(ident, start.date()) != start.date():
+            raise ValueError("Conflicting session dates.")
         if first <= start.date() <= last:
             yield start, row
 
@@ -124,13 +134,15 @@ def completed(
             rejected.add(ident)
             uncertain = True
 
+    # Resolve conflicts by ID across the entire response, even for one-day status calls.
+    month = first.replace(day=1)
+    end = first.replace(day=monthrange(first.year, first.month)[1])
+    samples: list[tuple[date, JsonObject, bool]] = []
     for text, entry in calendar.checked_month(api, first.strftime("%Y-%m")).items():
-        day = date.fromisoformat(text)
-        if first <= day <= last:
-            for plan in entry["trainingPlanList"]:
-                add(day, plan, from_history=False)
-    for stamp, record in history(api, first, last, zone):
-        add(stamp.date(), record, from_history=True)
-    for ident in rejected:
-        sessions.pop(ident, None)
-    return sessions, uncertain
+        samples.extend((date.fromisoformat(text), row, False) for row in entry["trainingPlanList"])
+    samples.extend((stamp.date(), row, True) for stamp, row in _buffered_history(api, month, end, zone))
+    selected = {positive_id(row.get("trainingId")) for day, row, _ in samples if first <= day <= last}
+    for day, row, from_history in samples:
+        if positive_id(row.get("trainingId")) in selected:
+            add(day, row, from_history=from_history)
+    return {i: pair for i, pair in sessions.items() if i not in rejected and first <= pair[0] <= last}, uncertain
