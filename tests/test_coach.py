@@ -366,6 +366,60 @@ class TestJobs(unittest.TestCase):
         self.assertEqual([r.url.path for r in fake.requests if r.method == "POST"],
                          [fx.SAVE_TEMPLATE_PATH, fx.RESERVE_PATH])
 
+    def test_calendar_and_history_must_be_clear_through_target_before_each_write(self):
+        for derive, after_create in ((False, False), (True, False), (True, True)):
+            for feed in ("history", "calendar"):
+                for day in ("2026-09-01", "2026-09-02"):
+                    with self.subTest(derive=derive, after_create=after_create, feed=feed, day=day):
+                        app, fake, settings, _, history, store = self.followup_fixture(derive=derive)
+                        settings.schedule[2] = settings.schedule.pop(1)
+                        if derive:
+                            settings.derive.target = 2
+                        busy = dict(history[0], trainingId=5010, title="Other", startTime=f"{day}T08:00",
+                                    endTime=f"{day}T09:00", isFinish=0, isReservation=True)
+                        records = list(history)
+                        fake.routes["GET", fx.HISTORY_PATH] = fx.history_route(records)
+                        month = fake.routes["GET", MONTH_PATH]
+                        plans = []
+
+                        def calendar(req, month=month, plans=plans, day=day):
+                            rows = month(req)
+                            if req.url.params["date"] == "2026-09":
+                                rows.append({"date": "2026-09-02", "trainingPlanList": []})
+                            return [dict(row, trainingPlanList=plans) if row["date"] == day else row for row in rows]
+
+                        def occupy(feed=feed, records=records, busy=busy, plans=plans):
+                            if feed == "history":
+                                records.append(busy)
+                            else:
+                                plans.append({"trainingId": 5010, "isFinish": 1})
+
+                        def save(req, store=store, occupy=occupy):
+                            receipt = store.save(req)
+                            occupy()
+                            return receipt
+
+                        fake.routes["GET", MONTH_PATH] = calendar
+                        fake.routes["POST", fx.SAVE_TEMPLATE_PATH] = save
+                        if not after_create:
+                            occupy()
+                        state = {}
+                        followup.run(app, datetime(2026, 8, 31, 13), settings, state, lambda _: None)
+                        self.assertEqual(state.get("status"), "occupied")
+                        self.assertEqual(len(store.posts), int(after_create))
+                        self.assertFalse(fake.calls("POST", fx.RESERVE_PATH))
+
+    def test_last_detail_read_catches_changed_source_with_unchanged_id(self):
+        app, fake, settings, today, _, store = self.followup_fixture(derive=True)
+        detail = fake.routes["GET", fx.TEMPLATE_DETAIL_PATH]
+        def changed(req):
+            if len(fake.calls("GET", fx.TEMPLATE_DETAIL_PATH)) == 2:
+                store.details["a" * 24]["actionLibraryList"][0]["weights"] = "10,20"
+            return detail(req)
+        fake.routes["GET", fx.TEMPLATE_DETAIL_PATH] = changed
+        followup.run(app, noon(today), settings, {}, lambda _: None)
+        self.assert_no_posts(fake)
+
     def test_copy_validates_original_loads_before_display_defaults(self):
         for weights in (None, "30", "30,", "30,bad", "30,-1", "30,NaN", "30,Infinity", "30,40,50"):
             with self.subTest(weights=weights):

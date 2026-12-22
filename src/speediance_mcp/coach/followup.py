@@ -15,7 +15,7 @@ from ..speediance.client import SpeedianceError
 from ..tools import calendar, workouts
 from ..tools._template_identity import TemplateRow, positive_id, select_template, template_pair, template_rows
 from ..tools.context import App
-from .settings import Jobs
+from .settings import Derive, Jobs
 
 DAY = timedelta(days=1)
 
@@ -113,8 +113,12 @@ def derive_plan(app: App, settings: Jobs, rows: list[TemplateRow]) -> list[JsonO
     fresh = template_rows(app, for_creation=True)
     if _named_pair(fresh, settings.schedule[rule.source]) != pair:
         return None
+    return _copy_plan(app, rule, fresh, pair)
+
+
+def _copy_plan(app: App, rule: Derive, rows: list[TemplateRow], pair: tuple[int, str]) -> list[JsonObject] | None:
     try:
-        workout = workouts._read_workout(app, select_template(app, pair[1], rows=fresh), for_copy=True)
+        workout = workouts._read_workout(app, select_template(app, pair[1], rows=rows), for_copy=True)
     except (ToolError, ValueError):
         return None
     if (positive_id(workout["id"]), workout["code"]) != pair:
@@ -192,10 +196,19 @@ def run(app: App, now: datetime, settings: Jobs, state: JsonObject, save: Callab
     state.update(day=str(day), target=str(target))
 
     def begin_write(operation: str, status: str, **identity: int | str) -> None:
+        if occupied():
+            raise _Occupied
+        if constrained():
+            raise ToolError("Training constraints changed before the scheduled write.")
+        if operation == "create":
+            state["copy_seen"] = True
         state["write_through"] = str(target)
         state["pending_write"] = {"operation": operation, "day": str(day), "target": str(target),
                                   "name": name, **identity}
         mark(status)
+
+    def constrained() -> bool:
+        return bool(workouts._fact_guard(app)) or any(row.get("mark") == "avoided" for row in app.memory.marks().values())
 
     def occupied() -> bool:
         # The source can disappear or be reclassified between the two writes.
@@ -205,20 +218,21 @@ def run(app: App, now: datetime, settings: Jobs, state: JsonObject, save: Callab
                     if any(str(p.get("trainingId")) == str(ident) and not calendar.completed_session(p)
                            for p in plans):
                         return True
-                elif (when == target and plans) or any(not calendar.reservation_flag(p.get("isFinish")) for p in plans):
+                elif plans:
                     return True
-            fresh = list(_history(app.api, today - DAY, today, zone))
-            if finished(fresh, settings, now) != source:
+            # Future reservations can be present in history alone. A later entry
+            # blocks the whole interval and can never become the source here.
+            fresh = list(_history(app.api, today - DAY, target, zone))
+            if any(start.date() > day for start, _ in fresh):
                 return True
-            if sum(positive_id(r.get("trainingId")) == ident for _, r in fresh) != 1:
-                return True
-            return any(day < start.date() <= target for start, _ in fresh)
+            return (finished(fresh, settings, now) != source
+                    or sum(positive_id(r.get("trainingId")) == ident for _, r in fresh) != 1)
         except (SpeedianceError, ValueError, OverflowError):
             return True
 
     if any(day < start.date() <= target for start, _ in history) or occupied():
         return mark("occupied")
-    if workouts._fact_guard(app) or any(row.get("mark") == "avoided" for row in app.memory.marks().values()):
+    if constrained():
         return mark("review", messages.constraints)
     rows = template_rows(app, for_creation=True)
     pair = _named_pair(rows, name)
@@ -239,9 +253,8 @@ def run(app: App, now: datetime, settings: Jobs, state: JsonObject, save: Callab
                 raise ToolError("The source template changed before creation.")
             if conflicts(baseline):
                 raise ToolError("The target name or an alias is no longer absent from the template list.")
-            if occupied():
-                raise _Occupied
-            state["copy_seen"] = True
+            if app.api.unit != rule.unit or _copy_plan(app, rule, baseline, expected_source) != plan:
+                raise ToolError("The source prescription changed before creation.")
             begin_write("create", "creating")
 
         if pair is None and name == name.strip() and not state.get("copy_seen") and not conflicts(rows):
@@ -270,8 +283,6 @@ def run(app: App, now: datetime, settings: Jobs, state: JsonObject, save: Callab
     def before_booking(inventory: list[TemplateRow]) -> None:
         if _named_pair(inventory, name) != expected or any(not (r["name"] or "").strip() for r in inventory):
             raise ToolError("The scheduled template name or identity changed.")
-        if occupied():
-            raise _Occupied
         begin_write("book", "booking", id=expected[0], code=code)
 
     try:
