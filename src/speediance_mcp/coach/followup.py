@@ -12,7 +12,7 @@ from ..models import JsonObject
 from ..speediance.api import SpeedianceAPI
 from ..speediance.client import SpeedianceError
 from ..tools import calendar, workouts
-from ..tools._template_identity import TemplateRow, positive_id, template_pair, template_rows
+from ..tools._template_identity import TemplateRow, positive_id, select_template, template_pair, template_rows
 from ..tools.context import App
 from .settings import Jobs
 
@@ -97,7 +97,13 @@ def derive_plan(app: App, settings: Jobs, rows: list[TemplateRow]) -> list[JsonO
     pair = _named_pair(rows, settings.schedule[rule.source])
     if not pair:
         return None
-    workout = workouts.get_workout(app, pair[1])
+    fresh = template_rows(app, for_creation=True)
+    if _named_pair(fresh, settings.schedule[rule.source]) != pair:
+        return None
+    try:
+        workout = workouts._read_workout(app, select_template(app, pair[1], rows=fresh), for_copy=True)
+    except (ToolError, ValueError):
+        return None
     if (positive_id(workout["id"]), workout["code"]) != pair:
         return None
     original = workout["exercises"]
@@ -206,7 +212,12 @@ def run(app: App, today: date, settings: Jobs, state: JsonObject, save: Callable
             return any(not (r["name"] or "").strip() or any(n in (r["name"] or "").casefold() for n in names)
                        for r in inventory)
 
+        source_name = settings.schedule[rule.source]
+        expected_source = _named_pair(rows, source_name)
+
         def before_create(baseline: list[TemplateRow]) -> None:
+            if expected_source is None or _named_pair(baseline, source_name) != expected_source:
+                raise ToolError("The source template changed before creation.")
             if conflicts(baseline):
                 raise ToolError("The target name or an alias is no longer absent from the template list.")
             if occupied():

@@ -111,6 +111,18 @@ class TestCoach(unittest.TestCase):
             fake.routes["GET", MONTH_PATH] = [{"date": DATE, "trainingPlanList": plans}]
             self.assertTrue(action(app, DATE, item["code"])["verified"])
 
+    def test_day_and_entry_reservations_must_agree(self):
+        item = {"templateId": 9001, "code": "a" * 24, "isReservation": True}
+        for action, flag, plans in ((tools.unschedule_workout, True, []),
+                                    (tools.unschedule_workout, "true", [dict(item, isReservation=False)]),
+                                    (tools.schedule_workout, False, [item])):
+            app, fake = setup(self)
+            fake.routes["GET", MONTH_PATH] = [{"date": DATE, "isReservationDay": flag, "trainingPlanList": plans}]
+            fake.routes["POST", fx.RESERVE_PATH] = True
+            with self.assertRaisesRegex(ToolError, "could not confirm"):
+                action(app, DATE, item["code"])
+            self.assertEqual(len(fake.calls("POST", fx.RESERVE_PATH)), 1)
+
     def test_alias_collision_stops_before_booking(self):
         app, fake = setup(self)
         fake.routes["GET", fx.TEMPLATES_PATH] = [*fx.TEMPLATES, {"id": 9, "code": "9001"}]
@@ -216,6 +228,46 @@ class TestJobs(unittest.TestCase):
         self.assertEqual(followup.run(app, today, settings, state, lambda _: None), "")
         self.assertEqual([r.url.path for r in fake.requests if r.method == "POST"],
                          [fx.SAVE_TEMPLATE_PATH, fx.RESERVE_PATH])
+
+    def test_copy_validates_original_loads_before_display_defaults(self):
+        for weights in (None, "30", "30,", "30,bad", "30,-1", "30,NaN", "30,Infinity", "30,40,50"):
+            with self.subTest(weights=weights):
+                app, fake, settings, today, _, store = self.followup_fixture(derive=True)
+                store.details["a" * 24]["actionLibraryList"][0]["weights"] = weights
+                followup.run(app, today, settings, {}, lambda _: None)
+                self.assert_no_posts(fake)
+        app, _, settings, today, _, store = self.followup_fixture(derive=True)
+        store.details["a" * 24]["actionLibraryList"][0]["weights"] = "30,0"
+        self.assertIn("Booked", followup.run(app, today, settings, {}, lambda _: None))
+        self.assertEqual([float(v) for v in store.posts[0]["actionLibraryList"][0]["weights"].split(",")], [30, 0, 0])
+
+    def test_copy_rejects_stale_source_detail(self):
+        for change in ({"name": "Changed"}, {"name": None}, {"isDeprecated": True}, {"isDeprecated": "unknown"}):
+            with self.subTest(change=change):
+                app, fake, settings, today, _, store = self.followup_fixture(derive=True)
+                store.details["a" * 24].update(change)
+                followup.run(app, today, settings, {}, lambda _: None)
+                self.assert_no_posts(fake)
+
+    def test_copy_checks_active_source_at_final_inventory(self):
+        for change in ({"name": "Changed"}, {"id": 9101}, {"code": "c" * 24}, {"isDeprecated": True}, None):
+            with self.subTest(change=change):
+                app, fake, settings, today, _, store = self.followup_fixture(derive=True)
+                calls = 0
+
+                def inventory(req, change=change, store=store):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 3:
+                        if change is None:
+                            return [*store.rows, dict(store.rows[0], id=9100, code="b" * 24)]
+                        return [{**store.rows[0], **change}]
+                    return store.rows
+
+                fake.routes["GET", fx.TEMPLATES_PATH] = inventory
+                followup.run(app, today, settings, {}, lambda _: None)
+                self.assertEqual(calls, 3)
+                self.assert_no_posts(fake)
 
     def test_create_baseline_still_requires_target_and_alias_absence(self):
         for competing in ("Example", "New LEGACY EXAMPLE template"):

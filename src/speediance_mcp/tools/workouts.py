@@ -74,17 +74,35 @@ def get_workout(app: App, code: str) -> JsonObject:
     Weights are in displayUnit. Customize (-1) uses direct weights; positive presets may resolve
     their own loads; a supported RM prescription has per-set rm and the exercise's rm_preset.
     Chain and eccentric overload amounts are not available in the template."""
-    row = select_template(app, code)
+    return _read_workout(app, select_template(app, code))
+
+
+def _read_workout(app: App, row: TemplateRow, *, for_copy: bool = False) -> JsonObject:
     detail = app.api.template(row["code"])
     problems = _detail_identity_problems(detail, row, app.api.device_type, require_pair=app.coach)
     if problems or detail is None:
         raise ToolError(" ".join(problems))
+    actions: list[JsonObject] = []
+    if for_copy:
+        deprecated = detail.get("isDeprecated", False)
+        if (detail.get("name") != row["name"] or type(deprecated) not in (int, bool, str)
+                or deprecated not in (False, "0", "false")):
+            raise ToolError("The source template changed or is no longer active.")
+        actions = stored_actions(detail)
+        _check_preserved_exercise_count(row, len(actions))
+        # Keep numeric sort order even when the API sends sort indices as strings.
+        detail = {**detail, "actionLibraryList": [{**a, "sort": n} for n, a in enumerate(actions)]}
     workout = read_template(detail)
     variants = _by_variant(app)
-    for exercise in workout["exercises"]:
+    for index, exercise in enumerate(workout["exercises"]):
         raw = variants.get(exercise["actionLibraryId"])
+        if for_copy and not raw:
+            raise ToolError("A source exercise is no longer available.")
         if raw:
             item = summarize_exercise(raw)
+            if for_copy:
+                # Check raw values before sets_for_kind supplies display defaults.
+                _preserved(actions[index], item, app.api.unit)
             exercise["groupId"] = item["groupId"]
             exercise["kind"] = item["kind"]
             exercise["sets"] = sets_for_kind(exercise["kind"], exercise["sets"])

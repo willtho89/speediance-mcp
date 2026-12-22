@@ -115,15 +115,18 @@ def _confirmed_booking(app: App, date: str, row: TemplateRow) -> bool:
     ident, code = template_pair(row)
     if template_pair(select_template(app, code)) != (ident, code):
         raise SpeedianceError("Template identity changed during reservation.")
-    days = [d.get("trainingPlanList") for d in app.api.calendar(date[:7], require_list=True) if d.get("date") == date]
-    if len(days) != 1 or not isinstance(days[0], list):
+    days = [d for d in app.api.calendar(date[:7], require_list=True) if d.get("date") == date]
+    if len(days) != 1 or not isinstance(days[0].get("trainingPlanList"), list):
         raise SpeedianceError("Missing or ambiguous target day.")
+    day = days[0]
     found = None
-    for entry in days[0]:
+    any_reserved = False
+    for entry in day["trainingPlanList"]:
         if not isinstance(entry, dict):
             raise SpeedianceError("Invalid calendar entry.")
         key, value = positive_id(entry.get("templateId")), entry.get("code")
         reserved = reservation_flag(entry.get("isReservation"))
+        any_reserved |= reserved
         if (entry.get("templateId") is not None and key is None) or (
                 value is not None and (not valid_code(value) or value != value.strip() or not value.isprintable())):
             raise SpeedianceError("Invalid calendar identity.")
@@ -133,6 +136,8 @@ def _confirmed_booking(app: App, date: str, row: TemplateRow) -> bool:
             found = reserved
         elif not valid_code(value) and (reserved or key is None):
             raise SpeedianceError("Incomplete calendar identity.")
+    if "isReservationDay" in day and reservation_flag(day["isReservationDay"]) != any_reserved:
+        raise SpeedianceError("The calendar day and its reservations disagree.")
     return found is True
 
 
