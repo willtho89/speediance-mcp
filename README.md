@@ -90,18 +90,18 @@ real training:
 
 ## Install
 
-Current source builds require **Python 3.13 or newer** and are tested on CPython 3.13, 3.14 and 3.15.
-Python 3.10–3.12 are no longer supported for new builds. Upgrade Python before installing from source
-or updating beyond the v0.2.0 wheel linked below. Check with `python3 --version` (Windows: `py --version`)
-and get a current stable patch from [python.org](https://www.python.org/downloads/) if needed.
+Version 0.3.0 requires **Python 3.13 or newer**. The supported CPython series are 3.13, 3.14 and 3.15;
+support for 3.10–3.12 has ended. Upgrade Python before installing or upgrading to 0.3.0 if needed.
+Check with `python3 --version` (Windows: `py --version`) and get a current stable patch from
+[python.org](https://www.python.org/downloads/).
 
 The easiest way is **pipx**, which installs the command in its own isolated environment:
 
 | OS | Install pipx | Install speediance-mcp |
 |---|---|---|
-| macOS | `brew install pipx && pipx ensurepath` | `pipx install https://github.com/willtho89/speediance-mcp/releases/download/v0.2.0/speediance_mcp-0.2.0-py3-none-any.whl` |
-| Windows | `py -m pip install --user pipx && py -m pipx ensurepath` | `pipx install https://github.com/willtho89/speediance-mcp/releases/download/v0.2.0/speediance_mcp-0.2.0-py3-none-any.whl` |
-| Linux | `python3 -m pip install --user pipx && python3 -m pipx ensurepath` | `pipx install https://github.com/willtho89/speediance-mcp/releases/download/v0.2.0/speediance_mcp-0.2.0-py3-none-any.whl` |
+| macOS | `brew install pipx && pipx ensurepath` | `pipx install https://github.com/willtho89/speediance-mcp/releases/download/v0.3.0/speediance_mcp-0.3.0-py3-none-any.whl` |
+| Windows | `py -m pip install --user pipx && py -m pipx ensurepath` | `pipx install https://github.com/willtho89/speediance-mcp/releases/download/v0.3.0/speediance_mcp-0.3.0-py3-none-any.whl` |
+| Linux | `python3 -m pip install --user pipx && python3 -m pipx ensurepath` | `pipx install https://github.com/willtho89/speediance-mcp/releases/download/v0.3.0/speediance_mcp-0.3.0-py3-none-any.whl` |
 
 Open a new terminal after `ensurepath`, then check `speediance-mcp --version`. To use a regular
 virtual environment, run `python -m pip install` with the same wheel URL.
@@ -196,14 +196,14 @@ needs forward slashes or doubled backslashes — `"C:/Users/you/.local/bin/speed
 ```
 
 **With uvx instead of pipx** (sign in first with
-`uvx --from git+https://github.com/willtho89/speediance-mcp@v0.2.0 speediance-mcp login`):
+`uvx --from git+https://github.com/willtho89/speediance-mcp@v0.3.0 speediance-mcp login`):
 
 ```json
 {
   "mcpServers": {
     "speediance": {
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/willtho89/speediance-mcp@v0.2.0", "speediance-mcp"]
+      "args": ["--from", "git+https://github.com/willtho89/speediance-mcp@v0.3.0", "speediance-mcp"]
     }
   }
 }
@@ -307,14 +307,20 @@ the backup privately: it contains credentials and coaching data. `pipx upgrade s
 would reuse the original install source, so switch sources explicitly:
 
 ```sh
-pipx install --force https://github.com/willtho89/speediance-mcp/releases/download/v0.2.0/speediance_mcp-0.2.0-py3-none-any.whl
+pipx install --force https://github.com/willtho89/speediance-mcp/releases/download/v0.3.0/speediance_mcp-0.3.0-py3-none-any.whl
 speediance-mcp --version
 ```
 
-In a virtual environment, use `python -m pip install --upgrade` and that same wheel URL. Restart
-the client; existing credentials and config need no migration or sign-in if still valid. To roll
-back, stop the client and reinstall the exact previous package (for the original snapshot shown
-here: `pipx install --force git+https://github.com/labatt/speediance-mcp@8956b013105edf0eac3e9565261c1b6aad6636e5`).
+If the existing pipx environment uses Python 3.10–3.12, uninstall the pipx package first (this
+leaves the app data alone), then install the wheel with `--python` pointing to a supported interpreter.
+For a regular virtual environment, create one with a supported interpreter if needed, then use
+`python -m pip install --upgrade` and the same wheel URL. Restart the client; existing credentials
+and config need no migration or sign-in if still valid.
+
+To roll back, stop the client and reinstall the exact previous package: for the fork's prior
+release, use the [v0.2.0 wheel](https://github.com/willtho89/speediance-mcp/releases/download/v0.2.0/speediance_mcp-0.2.0-py3-none-any.whl)
+with `pipx install --force`; for the original upstream snapshot, use
+`pipx install --force git+https://github.com/labatt/speediance-mcp@8956b013105edf0eac3e9565261c1b6aad6636e5`.
 Restore the private backup if you need the exact prior data state; this discards post-backup changes.
 The data paths and the default English names are unchanged. To localize Speediance content, run
 `speediance-mcp login --language de` (or `en`, `fr`, `es`, `it`, `ko`) with your usual region and
@@ -329,8 +335,8 @@ will not silently rewrite preferences or enable the affected gear.
 Use Docker Engine with Docker Compose v2. Fetch the version's Compose file, then pull the image:
 
 ```sh
-curl -fsSLo compose.yaml https://raw.githubusercontent.com/willtho89/speediance-mcp/v0.2.0/compose.yaml
-printf '%s\n' 'SPEEDIANCE_IMAGE=ghcr.io/willtho89/speediance-mcp:v0.2.0' > speediance-compose.env
+curl -fsSLo compose.yaml https://raw.githubusercontent.com/willtho89/speediance-mcp/v0.3.0/compose.yaml
+printf '%s\n' 'SPEEDIANCE_IMAGE=ghcr.io/willtho89/speediance-mcp:v0.3.0' > speediance-compose.env
 docker compose --env-file speediance-compose.env pull
 ```
 
@@ -341,7 +347,7 @@ docker compose --env-file speediance-compose.env run --rm --no-deps speediance l
 docker compose --env-file speediance-compose.env run --rm --no-deps speediance status
 ```
 
-For a local build instead, clone `v0.2.0`, run `docker compose build` inside the checkout, then
+For a local build instead, clone `v0.3.0`, run `docker compose build` inside the checkout, then
 omit `--env-file speediance-compose.env` from the login, status and client commands.
 
 Choose your own region, unit, and unused client type, as for a native install. The image runs as
@@ -374,7 +380,7 @@ user's browser on your private network. The proxy must share the Docker network 
 route the hostname publicly. First log in using the stdio instructions above, then start HTTP:
 
 ```sh
-curl -fsSLo compose.private.yaml https://raw.githubusercontent.com/willtho89/speediance-mcp/v0.2.0/compose.private.yaml
+curl -fsSLo compose.private.yaml https://raw.githubusercontent.com/willtho89/speediance-mcp/v0.3.0/compose.private.yaml
 printf '%s\n' check_connection browse_programs get_planned_session > speediance-tools.txt
 SPEEDIANCE_PRIVATE_URL=https://speediance.coach.example \
   SPEEDIANCE_TOOL_ALLOWLIST=./speediance-tools.txt \
