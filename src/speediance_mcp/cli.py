@@ -43,12 +43,6 @@ def _parser() -> argparse.ArgumentParser:
     serve.add_argument("--allow-redirect-host", action="append", dest="allow_redirect_host", metavar="HOST",
                        help="Also allow OAuth clients that redirect to HOST (claude.ai, claude.com, localhost "
                             "and 127.0.0.1 are always allowed).")
-    coach = sub.add_parser("coach", help="Serve the limited training tools over mutual TLS.")
-    coach.add_argument("--public-url", required=True, help="HTTPS origin that clients use.")
-    coach.add_argument("--tls-dir", type=Path, required=True, help="Directory with server.crt, server.key and client-ca.crt.")
-    coach.add_argument("--host", default="127.0.0.1")
-    coach.add_argument("--port", type=int, default=8765)
-    coach.add_argument("--jobs", type=Path, help="Optional local job configuration (Linux only).")
     login = sub.add_parser("login", help="Sign in to Speediance and store credentials locally.")
     login.add_argument("--email")
     login.add_argument("--region", choices=["Global", "EU"], default="Global")
@@ -77,9 +71,6 @@ def main(argv: list[str] | None = None) -> int:
     command = args.command or "serve"
     if command == "serve":
         return _serve(args)
-    if command == "coach":
-        from .coach.server import serve
-        return serve(args.public_url, args.tls_dir, args.host, args.port, args.jobs)
     if command == "login":
         return _login(args)
     if command == "logout":

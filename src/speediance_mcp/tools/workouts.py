@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import Annotated
 
 from mcp.server.mcpserver.exceptions import ToolError
@@ -74,84 +73,17 @@ def get_workout(app: App, code: str) -> JsonObject:
     Weights are in displayUnit. Customize (-1) uses direct weights; positive presets may resolve
     their own loads; a supported RM prescription has per-set rm and the exercise's rm_preset.
     Chain and eccentric overload amounts are not available in the template."""
-    return _read_workout(app, select_template(app, code))
-
-
-def _check_copy_action(action: JsonObject, item: LibraryExercise, unit: str) -> list[int]:
-    """Reject lossy prescriptions and return the validated rest seconds per set."""
-    stored = _preserved(action, item, unit)
-    kind = item["kind"]
-    expected = "1" if kind == "reps" else "2"
-    for key in ("completionMethod", "countType"):
-        value = stored.get(key)
-        if value is not None and any(v.strip() != expected for v in str(value).split(",")):
-            raise ToolError("The stored set type disagrees with the exercise library.")
-    for key in ("counterweight", "counterweight2", "level", "weights"):
-        if (key == "level" and kind == "level") or (key == "weights" and kind == "reps"):
-            continue
-        value = stored.get(key)
-        if value not in (None, "") and any(stored_number(v) != 0 for v in str(value).split(",")):
-            raise ToolError("The copy would lose stored resistance settings.")
-    if item["unilateral"] and any(v.strip() not in ("1", "2") for v in str(stored.get("leftRight")).split(",")):
-        raise ToolError("The copy would assign a side to a set without one.")
-    # _preserved validates both lists and fills a missing field from the other.
-    rests = [int(value) for value in str(stored["breakTime"]).split(",")]
-    if rests != [int(value) for value in str(stored["breakTime2"]).split(",")]:
-        raise ToolError("The stored rest times disagree between breakTime and breakTime2.")
-    return rests
-
-
-def _active_detail(detail: JsonObject, row: TemplateRow) -> bool:
-    actions = detail.get("actionLibraryList")
-    return (isinstance(actions, list) and all(count is None or str(count) == str(len(actions))
-                                               for count in (row.get("actionNum"), detail.get("actionNum")))
-            and detail.get("name") == row["name"]
-            and all(type(flag) in (int, bool, str) and flag in (False, "0", "false")
-                    for flag in (detail.get("isDeprecated", False), row.get("isDeprecated", False))))
-
-
-def _ordered_actions(detail: JsonObject) -> list[JsonObject]:
-    """Use one unambiguous numeric order for reading, copying and verifying."""
-    actions = stored_actions(detail)
-    if len(actions) > 1:
-        positions = [str(a.get("sort")) for a in actions]
-        if any(not p.isascii() or not p.isdecimal() for p in positions):
-            raise ValueError("Invalid exercise order")
-        indices = list(map(int, positions))
-        if indices != sorted(set(indices)):
-            raise ValueError("Missing or ambiguous exercise order")
-    return [{**a, "sort": n} for n, a in enumerate(actions)]
-
-
-def _read_workout(app: App, row: TemplateRow, *, for_copy: bool = False) -> JsonObject:
+    row = select_template(app, code)
     detail = app.api.template(row["code"])
-    problems = _detail_identity_problems(detail, row, app.api.device_type, require_pair=app.coach)
+    problems = _detail_identity_problems(detail, row, app.api.device_type)
     if problems or detail is None:
         raise ToolError(" ".join(problems))
-    actions: list[JsonObject] = []
-    if app.coach or for_copy:
-        try:
-            actions = _ordered_actions(detail)
-        except ValueError as exc:
-            raise ToolError("Cannot establish the workout's exercise order.") from exc
-        detail = {**detail, "actionLibraryList": actions}
-    if for_copy:
-        if not _active_detail(detail, row):
-            raise ToolError("The source template changed or is no longer active.")
-        _check_preserved_exercise_count(row, len(actions))
     workout = read_template(detail)
     variants = _by_variant(app)
-    for index, exercise in enumerate(workout["exercises"]):
+    for exercise in workout["exercises"]:
         raw = variants.get(exercise["actionLibraryId"])
-        if for_copy and not raw:
-            raise ToolError("A source exercise is no longer available.")
         if raw:
             item = summarize_exercise(raw)
-            if for_copy:
-                # Check raw values before sets_for_kind supplies display defaults.
-                rests = _check_copy_action(actions[index], item, app.api.unit)
-                for stored_set, rest in zip(exercise["sets"], rests, strict=True):
-                    stored_set["rest"] = rest
             exercise["groupId"] = item["groupId"]
             exercise["kind"] = item["kind"]
             exercise["sets"] = sets_for_kind(exercise["kind"], exercise["sets"])
@@ -170,9 +102,8 @@ def get_planned_session(app: App, course_id: Annotated[int, Field(strict=True, g
     official course, 4 for AI); see get_calendar's openWith. The AI payload is not live-verified.
     This does not book the course or read completed sets; for templates use get_workout.
     """
-    bookings = "get_planned_workouts" if app.coach else "get_calendar"
     if course_id.__class__ is not int or course_id <= 0:
-        raise ToolError(f"course_id must be a positive integer from browse_programs or {bookings}.")
+        raise ToolError("course_id must be a positive integer from browse_programs or get_calendar.")
     if type is not None and (type.__class__ is not int or type not in PLAN_CALENDAR_TYPES):
         raise ToolError("type must be a calendar type: 1, 2 or 4, or omit it for the official catalog.")
     try:
@@ -182,7 +113,7 @@ def get_planned_session(app: App, course_id: Annotated[int, Field(strict=True, g
             plan_type, detail = app.api.calendar_course_plan(course_id, type)
     except PlanNotFound:
         if type is not None:
-            raise ToolError(f"Plan {course_id} is unavailable. Use the courseId and type from {bookings}. "
+            raise ToolError(f"Plan {course_id} is unavailable. Use the courseId and type from get_calendar. "
                             "AI plans may require an active Speediance subscription.") from None
         raise ToolError(f"Official course {course_id} is unavailable. Use browse_programs to find its "
                         "current courseId by title or stable courseCode.") from None
@@ -354,11 +285,9 @@ def _fact_guard(app: App) -> JsonObject:
     return out
 
 
-def _detail_identity_problems(detail: object, row: TemplateRow, device_type: int, *, require_pair: bool = False) -> list[str]:
+def _detail_identity_problems(detail: object, row: TemplateRow, device_type: int) -> list[str]:
     if not isinstance(detail, dict) or not detail:
         return ["Speediance returned no detail for the listed template."]
-    if require_pair and not {"id", "code"} <= detail.keys():
-        return ["Incomplete template identity."]
     if "id" not in detail and "code" not in detail:
         return ["Template detail has no comparable id or code."]
     expected_id, expected_code = template_pair(row)
@@ -390,17 +319,13 @@ def _receipt_matches(receipt: object, row: TemplateRow, device_type: int, *, pre
 def _verified(app: App, body: JsonObject, row: TemplateRow) -> JsonObject:
     try:
         stored = app.api.template(row["code"])
-        mismatches = _detail_identity_problems(stored, row, app.api.device_type, require_pair=app.coach)
-        if app.coach and stored is not None and not mismatches and not _active_detail(stored, row):
-            mismatches.append("The saved template name, exercise count or active state could not be confirmed.")
+        mismatches = _detail_identity_problems(stored, row, app.api.device_type)
     except SpeedianceError:
         stored = None
         mismatches = ["Could not read the template detail after saving."]
     identities_match = not mismatches
     if identities_match:
         try:
-            if app.coach and stored is not None:
-                stored = {**stored, "actionLibraryList": _ordered_actions(stored)}
             mismatches.extend(verify(body, stored))
         except (AttributeError, TypeError, ValueError):
             mismatches.append("Speediance returned a malformed template prescription after saving.")
@@ -425,6 +350,7 @@ def _clean_name(name: object) -> str:
     return name
 
 
+@pin_template_scope
 def create_workout(app: App, name: str, exercises: list[JsonObject]) -> JsonObject:
     """Create a custom workout template. `exercises` is an ordered list of
     {"name": "..." or "group_id": N, "sets": [...], "rest_seconds": 60}. Sets by movement kind:
@@ -443,22 +369,12 @@ def create_workout(app: App, name: str, exercises: list[JsonObject]) -> JsonObje
     stored something different — tell the user. Never program a ⊘avoided movement unless asked by name.
     The reply carries the user's hardConstraints and legacyUnreviewed facts when there are any.
     Re-check these against the workout before telling the user it's done."""
-    return _create_workout(app, name, exercises)
-
-
-@pin_template_scope
-def _create_workout(
-    app: App, name: str, exercises: list[JsonObject], *,
-    before_write: Callable[[list[TemplateRow], JsonObject], None] | None = None,
-) -> JsonObject:
     name = _clean_name(name)
     specs = _resolve_specs(app, exercises)
     avoided = _avoided_flags(app, specs)
     body = build_template(name, specs, unit=app.api.unit, device_type=app.api.device_type)
     baseline = template_rows(app, for_creation=True)
     before_ids, before_codes = {int(r["id"]) for r in baseline}, {r["code"] for r in baseline}
-    if before_write is not None:
-        before_write(baseline, body)
     try:
         receipt = app.api.save_template(body)
     except Rejected as exc:
@@ -475,8 +391,6 @@ def _create_workout(
         raise ToolError(unconfirmed) from exc
     # An edit can change an id while keeping its code, so both identities must be new.
     created = [r for r in rows_after if r["code"] not in before_codes and r.get("name") == name]
-    if app.coach and sum(int(r["id"]) not in before_ids and r["code"] not in before_codes for r in rows_after) != 1:
-        raise ToolError(unconfirmed)
     if len(created) != 1 or int(created[0]["id"]) in before_ids:
         raise ToolError(unconfirmed)
     if not _receipt_matches(receipt, created[0], app.api.device_type):
@@ -508,13 +422,11 @@ def update_workout(
         raise
     except SpeedianceError as exc:
         raise ToolError(f"Could not read the workout template detail. {REFRESH_TEMPLATES}") from exc
-    problems = _detail_identity_problems(detail, row, app.api.device_type, require_pair=app.coach)
+    problems = _detail_identity_problems(detail, row, app.api.device_type)
     if problems or detail is None:
         raise ToolError(f"{' '.join(problems)} {REFRESH_TEMPLATES}")
-    if app.coach and not _active_detail(detail, row):
-        raise ToolError(f"The template is inactive or its name or exercise count is inconsistent. {REFRESH_TEMPLATES}")
     try:
-        unused = _ordered_actions(detail) if app.coach else stored_actions(detail)
+        unused = stored_actions(detail)
     except ValueError as exc:
         raise ToolError(f"Can't safely update template {template_id!r}: {exc}.") from None
     if exercises is None:
@@ -545,15 +457,6 @@ def update_workout(
         raise ToolError(f"The template name changed or is no longer usable. {REFRESH_TEMPLATES}")
     if exercises is None:
         _check_preserved_exercise_count(latest_row, len(unused))
-    if app.coach:
-        # A rename still replaces every exercise. Recheck the prescription after
-        # the inventory read, even when the ID and exercise count stayed the same.
-        current = app.api.template(latest_row["code"])
-        if (current is None or _detail_identity_problems(current, latest_row, app.api.device_type, require_pair=True)
-                or not _active_detail(current, latest_row)
-                or any(current.get(key) != detail.get(key)
-                       for key in ("name", "actionLibraryList", "bgColor", "totalCapacity"))):
-            raise ToolError(f"The template changed before saving. {REFRESH_TEMPLATES}")
     before_codes = {r["code"] for r in latest}
     try:
         receipt = app.api.save_template(body)

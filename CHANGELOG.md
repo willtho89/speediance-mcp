@@ -1,11 +1,5 @@
 # Changelog
 
-## Unreleased
-
-- Added an opt-in `coach` command with direct mutual TLS, a limited training tool set,
-  verified custom template reservations and optional Linux scheduler sockets. Standard
-  stdio and OAuth deployments keep their existing tool lists.
-
 ## 0.3.0
 
 - Python 3.13 is now the minimum; Python 3.10–3.12 are no longer supported.
