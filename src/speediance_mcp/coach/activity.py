@@ -63,6 +63,17 @@ def session_times(
     return start, end
 
 
+def buffered_calendar(api: SpeedianceAPI, first: date, last: date) -> dict[date, JsonObject]:
+    """Fetch each calendar month touching the interval or either adjacent UTC day once."""
+    days: dict[date, JsonObject] = {}
+    cursor = first - DAY
+    while cursor <= last + DAY:
+        rows = calendar.checked_month(api, cursor.strftime("%Y-%m"))
+        days.update((date.fromisoformat(text), item) for text, item in rows.items())
+        cursor = cursor.replace(day=monthrange(cursor.year, cursor.month)[1]) + DAY
+    return days
+
+
 def _buffered_history(api: SpeedianceAPI, first: date, last: date, zone: tzinfo) -> Iterator[tuple[datetime, JsonObject]]:
     # A timestamp with an offset can fall on a different local date than the feed's date filter.
     for row in api.history(str(first - DAY), str(last + DAY), require_list=True):
@@ -142,10 +153,21 @@ def completed(
     month = first.replace(day=1)
     end = first.replace(day=monthrange(first.year, first.month)[1])
     samples: list[tuple[date, JsonObject, bool]] = []
-    for text, entry in calendar.checked_month(api, first.strftime("%Y-%m")).items():
-        samples.extend((date.fromisoformat(text), row, False) for row in entry["trainingPlanList"])
+    for recorded, entry in buffered_calendar(api, first, last).items():
+        samples.extend((recorded, row, False) for row in entry["trainingPlanList"])
     samples.extend((stamp.date(), row, True) for stamp, row in _buffered_history(api, month, end, zone))
-    selected = {positive_id(row.get("trainingId")) for day, row, _ in samples if first <= day <= last}
+
+    def relevant(day: date, row: JsonObject) -> bool:
+        if first <= day <= last:
+            return True
+        if "startTime" not in row:
+            return False
+        try:
+            return first <= local_start(row["startTime"], zone).date() <= last
+        except (ValueError, OverflowError):
+            return False  # Still reconciled below if another row selected this ID.
+
+    selected = {positive_id(row.get("trainingId")) for day, row, _ in samples if relevant(day, row)}
     for day, row, from_history in samples:
         if positive_id(row.get("trainingId")) in selected:
             add(day, row, from_history=from_history)

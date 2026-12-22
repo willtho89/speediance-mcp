@@ -15,7 +15,7 @@ from ..speediance.client import SpeedianceError
 from ..tools import calendar, workouts
 from ..tools._template_identity import TemplateRow, positive_id, select_template, template_pair, template_rows
 from ..tools.context import App
-from .activity import _local_time, local_start, session_times
+from .activity import _local_time, buffered_calendar, local_start, session_times
 from .activity import history as read_history
 from .settings import Derive, Jobs
 
@@ -54,28 +54,18 @@ def finished(records: list[tuple[datetime, JsonObject]], settings: Jobs, now: da
 
 
 def entries(api: SpeedianceAPI, source: Source, last: date, zone: ZoneInfo) -> Iterator[tuple[date, list[JsonObject]]]:
-    # Like the history feed, a UTC calendar can file a local start one day
-    # either side of the window. Load those months without requiring padding days.
-    day = source.day - DAY
-    months: dict[str, dict[str, JsonObject]] = {}
-    while day <= last + DAY:
-        month = day.strftime("%Y-%m")
-        if month not in months:
-            months[month] = calendar.checked_month(api, month)
-            for text, entry in months[month].items():
-                recorded = date.fromisoformat(text)
-                for plan in entry["trainingPlanList"]:
-                    if recorded != source.day and positive_id(plan.get("trainingId")) == source.ident:
-                        raise ValueError("Calendar and history disagree on the source training day.")
-                    # A different workout can occupy a local day even if filed under a UTC date.
-                    if "startTime" in plan:
-                        local = local_start(plan["startTime"], zone).date()
-                        if local != recorded and (source.day <= recorded <= last or source.day <= local <= last):
-                            raise ValueError("Calendar start conflicts with the local training day.")
-        if not source.day <= day <= last:
-            day += DAY
-            continue
-        row = months[month].get(str(day))
+    days = buffered_calendar(api, source.day, last)
+    for recorded, entry in days.items():
+        for plan in entry["trainingPlanList"]:
+            if recorded != source.day and positive_id(plan.get("trainingId")) == source.ident:
+                raise ValueError("Calendar and history disagree on the source training day.")
+            if "startTime" in plan:
+                local = local_start(plan["startTime"], zone).date()
+                if local != recorded and (source.day <= recorded <= last or source.day <= local <= last):
+                    raise ValueError("Calendar start conflicts with the local training day.")
+    day = source.day
+    while day <= last:
+        row = days.get(day)
         if row is None:
             raise ValueError("Incomplete calendar.")
         plans = row["trainingPlanList"]

@@ -28,6 +28,10 @@ def noon(day):
     return datetime.combine(day, time(12))
 
 
+def calendar_route(days):
+    return lambda req: [row for row in days if row["date"][:7] == req.url.params["date"]]
+
+
 def setup(test, routes=None, creds=CREDS):
     app, fake = make_app(test, routes, creds=creds)
     app.coach = True
@@ -36,7 +40,7 @@ def setup(test, routes=None, creds=CREDS):
 
 class TestCoach(unittest.TestCase):
     def test_only_training_actions(self):
-        app, _ = setup(self)
+        app, fake = setup(self)
         server = training_server(app)
         available = asyncio.run(server.list_tools())
         self.assertEqual(len(available), 26)
@@ -51,6 +55,7 @@ class TestCoach(unittest.TestCase):
         self.assertEqual(set(tools.check_connection(app)), {"connected", "region", "displayUnit"})
         detail = tools.get_session_detail(app, 5001)
         self.assertNotIn("maxHeartRate", detail["exercises"][0]["setLog"][0])
+        fake.routes["GET", MONTH_PATH] = calendar_route(fx.CALENDAR_2026_08)
         self.assertNotIn("otherActivities", str(tools.get_calendar(app, "2026-08")))
 
     def test_tls_required_and_no_proxy_headers(self):
@@ -321,6 +326,28 @@ class TestJobs(unittest.TestCase):
                 self.assertEqual(jobs.run(app, settings, "status", day), expected)
         self.assert_no_posts(fake)
 
+    def test_adjacent_calendar_conflict_excludes_only_the_disputed_completion(self):
+        from speediance_mcp.coach import jobs
+
+        for zone, day, start, end in (
+            ("Europe/Berlin", "2026-09-01", "2026-08-31T22:15Z", "2026-08-31T23:00Z"),
+            ("America/New_York", "2026-08-31", "2026-09-01T01:15Z", "2026-09-01T02:00Z"),
+        ):
+            for other_id in (5000, 5010):
+                with self.subTest(zone=zone, other_id=other_id):
+                    app, fake = setup(self)
+                    settings = self.settings(app.home)
+                    app.coach_timezone = settings.timezone = zone
+                    row = dict(fx.HISTORY[0], startTime=start, endTime=end, isFinish=1)
+                    fake.routes["GET", fx.HISTORY_PATH] = fx.history_route([row])
+                    plan = dict(row, trainingId=other_id, isFinish=0)
+                    fake.routes["GET", MONTH_PATH] = calendar_route([{"date": start[:10], "trainingPlanList": [plan]}])
+                    valid = other_id != 5000
+                    self.assertEqual(jobs.run(app, settings, "status", day), "yes" if valid else "unknown")
+                    days = tools.get_calendar(app, day[:7])["days"]
+                    self.assertEqual([d["date"] for d in days], [day] if valid else [])
+                    self.assert_no_posts(fake)
+
     def test_status_ignores_health_imports_and_unfinished_reservations(self):
         from speediance_mcp.coach import jobs
 
@@ -330,11 +357,11 @@ class TestJobs(unittest.TestCase):
             dict(fx.HISTORY[0], startTime=f"{DATE}T10:00:00", belongUserHealth="1"),
             dict(fx.HISTORY[0], startTime=f"{DATE}T11:00:00", trainingId=5010, isReservation=True, isFinish=0),
         ])
-        fake.routes["GET", MONTH_PATH] = [{"date": DATE, "trainingPlanList": [
+        fake.routes["GET", MONTH_PATH] = calendar_route([{"date": DATE, "trainingPlanList": [
             {"trainingId": 5011, "isReservation": True},
             {"trainingId": 5012, "isFinish": 0, "isReservation": True},
             {"trainingId": 5013, "isFinish": 1, "belongUserHealth": True},
-        ]}]
+        ]}])
         self.assertEqual(jobs.run(app, settings, "status", DATE), "no")
         self.assert_no_posts(fake)
 
@@ -358,7 +385,7 @@ class TestJobs(unittest.TestCase):
                     settings.timezone = "Europe/Berlin"
                     row = dict(fx.HISTORY[0], startTime=f"{day}T{start}", endTime=f"{day}T{end}")
                     plans = [dict(row, isFinish=1)] if raw else []
-                    fake.routes["GET", MONTH_PATH] = [{"date": day, "trainingPlanList": plans}]
+                    fake.routes["GET", MONTH_PATH] = calendar_route([{"date": day, "trainingPlanList": plans}])
                     fake.routes["GET", fx.HISTORY_PATH] = [] if raw else [row]
                     clock_time = datetime.fromisoformat(f"{day}T{now}")
                     with patch("speediance_mcp.coach.jobs.datetime") as clock:
@@ -374,9 +401,9 @@ class TestJobs(unittest.TestCase):
 
         app, fake = setup(self)
         fake.routes["GET", fx.HISTORY_PATH] = []
-        fake.routes["GET", MONTH_PATH] = [{"date": DATE, "trainingPlanList": [
+        fake.routes["GET", MONTH_PATH] = calendar_route([{"date": DATE, "trainingPlanList": [
             {"trainingId": 5010, "isFinish": "1"},
-        ]}]
+        ]}])
         self.assertEqual(jobs.run(app, self.settings(app.home), "status", DATE), "yes")
         self.assert_no_posts(fake)
 
@@ -618,7 +645,7 @@ class TestJobs(unittest.TestCase):
                 settings = self.settings(app.home)
                 app.coach_timezone = settings.timezone = zone
                 raw = {"trainingId": 5010, "isFinish": 1, "endTime": end, "trainingTime": 1800}
-                fake.routes["GET", MONTH_PATH] = [{"date": DATE, "trainingPlanList": [raw]}]
+                fake.routes["GET", MONTH_PATH] = calendar_route([{"date": DATE, "trainingPlanList": [raw]}])
                 fake.routes["GET", fx.HISTORY_PATH] = []
                 with patch("speediance_mcp.coach.jobs.datetime") as clock, patch(
                     "speediance_mcp.coach.tools.datetime", clock
@@ -643,7 +670,7 @@ class TestJobs(unittest.TestCase):
             with self.subTest(now=now, fields=fields):
                 app, fake = setup(self)
                 plans = [dict(trainingId=5010, isFinish=1, **values) for values in fields]
-                fake.routes["GET", MONTH_PATH] = [{"date": DATE, "trainingPlanList": plans}]
+                fake.routes["GET", MONTH_PATH] = calendar_route([{"date": DATE, "trainingPlanList": plans}])
                 fake.routes["GET", fx.HISTORY_PATH] = []
                 with patch("speediance_mcp.coach.jobs.datetime") as clock, patch(
                     "speediance_mcp.coach.tools.datetime", clock
@@ -662,7 +689,7 @@ class TestJobs(unittest.TestCase):
                 settings = self.settings(app.home)
                 app.coach_timezone = settings.timezone = "Europe/Berlin"
                 raw = {"trainingId": "5000", "isFinish": 1, "endTime": f"{DATE}T{end}"}
-                fake.routes["GET", MONTH_PATH] = [{"date": DATE, "trainingPlanList": [raw]}]
+                fake.routes["GET", MONTH_PATH] = calendar_route([{"date": DATE, "trainingPlanList": [raw]}])
                 fake.routes["GET", fx.HISTORY_PATH] = [dict(fx.HISTORY[0], startTime=f"{DATE}T11:00")]
                 with patch("speediance_mcp.coach.jobs.datetime") as clock, patch(
                     "speediance_mcp.coach.tools.datetime", clock
@@ -709,7 +736,7 @@ class TestJobs(unittest.TestCase):
                     if reverse:
                         plans.reverse()
                     day = "2026-08-31"
-                    fake.routes["GET", MONTH_PATH] = [{"date": day, "trainingPlanList": plans}]
+                    fake.routes["GET", MONTH_PATH] = calendar_route([{"date": day, "trainingPlanList": plans}])
                     self.assertEqual(jobs.run(app, settings, "status", day), "yes" if valid else "unknown")
                     self.assertEqual(bool(tools.get_calendar(app, "2026-08")["days"]), valid)
                     self.assert_no_posts(fake)
