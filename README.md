@@ -406,6 +406,9 @@ data dir; `create_workout` and `update_workout` flag any avoided exercise they w
 | `check_connection` | Verify the Speediance login is live |
 | `get_calendar` | A month's scheduled and completed sessions, with `openWith` where supported |
 | `get_session_detail` | Logged sets, reps, weights, rowing and cardio; Speediance's saved PB flags where available |
+| `get_rep_analysis` | Inspect speed, power and cable travel per rep, plus the recorded exercise scores |
+| `get_velocity_loss` | Compare the fastest and final reps on each cable and track peak speed across sets |
+| `get_strength_balance` | Compare left and right cable power over up to 10 recent weighted sessions |
 | `get_heart_rate` | A watch-paired session's heart-rate curve and summary |
 | `get_training_stats` | Totals between two dates |
 | `get_weekly_training_summary` | Compare 1 to 52 weeks (default 4) by training days, sessions, minutes and volume |
@@ -413,6 +416,8 @@ data dir; `create_workout` and `update_workout` flag any avoided exercise they w
 | `get_recovery` | Opt-in readiness, sleep, wellness baselines and muscle fatigue |
 | `get_readiness_trend` | Opt-in readiness and sleep trend (up to 14 days) |
 | `get_body_metrics` | Opt-in latest body and fitness metrics where synced |
+| `get_training_load_trend` | Daily load and Speediance's target range over 1 to 90 days (default 28) |
+| `get_strength_assessment` | Regional strength scores with an optional comparison to recent Epley estimates |
 | `get_strength_profile` | Estimated 1RM per recently trained movement |
 | `get_muscle_balance` | Which muscles the recent work loaded, push:pull and upper:lower, and what's been missed |
 | `compare_sessions` | A session versus the previous one, per movement |
@@ -449,7 +454,7 @@ data dir; `create_workout` and `update_workout` flag any avoided exercise they w
 Additional tools include `get_heart_rate`, `get_training_stats`, `compare_sessions`, `get_exercise`,
 `list_accessories`, `unschedule_workout`, `browse_programs`, `list_facts`, `import_facts`,
 `get_muscle_balance`, `log_off_machine_workout`, `get_off_machine_log`, `delete_off_machine_day`,
-`get_planned_session` and the three opt-in health tools.
+`get_planned_session` and the opt-in health tools.
 `set_preferences`, `suggest_load` and `create_workout` have their own schema. `remember_fact` and
 `forget_fact` differ from GM Manager's (see below).
 
@@ -485,8 +490,36 @@ Schedules are not paginated. Read-only catalog calls do not automatically sign i
 The catalog and calendar integrate [Ian P. Christian's course work (#3)](https://github.com/labatt/speediance-mcp/pull/3)
 and [planned sessions (#6)](https://github.com/labatt/speediance-mcp/pull/6).
 
-**Optional health data and PB flags:** Health is read only when `get_recovery`, `get_readiness_trend`,
-or `get_body_metrics` is explicitly called; `get_athlete_snapshot` does not fetch it. Empty feeds have
+### Training analysis
+
+Use a completed session's `trainingId` from `get_calendar` as `training_id` for `get_rep_analysis`
+or `get_velocity_loss`. Pass `group_id` to focus on one movement. Both tools support custom workouts,
+courses, AI workouts, Free Lift and quick lifts when the session contains rep measurements.
+Each cable has its own sequence. A missing measurement stays null. An empty list means no matching
+measurements were available.
+
+- `get_rep_analysis` returns speed in m/s, power in watts, cable travel in metres and the exercise
+  scores Speediance recorded. Cable travel alone cannot establish exercise form.
+- `get_velocity_loss` calculates `lossPct` as 100 × (1 − final speed / peak speed) per cable.
+  `vsFirstSetPct` compares the current peak to the first recorded peak for that cable and exercise.
+  A negative value means a faster set. Check the load and training mode before interpreting a change.
+- `get_strength_balance(days=28)` compares mean cable power per movement and session. Each bilateral
+  set with constant equal resistance and power on both sides counts once. The gap is the absolute
+  difference as a percentage of the higher mean. A cable difference alone cannot establish limb
+  strength. Use `group_id` to filter and `days` to choose a window from 1 to 90 days.
+- `get_training_load_trend(days=28)` returns one row per day through today. A recorded zero and a
+  missing day have different meanings. The latter has a null load. The status uses that day's target.
+- `get_strength_assessment()` reads Speediance's latest summary. Pass `compare_recent=true` to add
+  Epley estimates from up to 10 recent weighted sessions. Only an unambiguous exercise name match
+  gets an estimate. Speediance's own 1RM and the estimate can come from different sessions.
+
+These tools use the existing app login. They only read data when called and require no separate
+Open API token. See the [community API notes](https://github.com/labatt/speediance-api/blob/main/docs/verified.md)
+for the training load and strength score routes.
+
+**Optional health data and PB flags:** Health data is fetched only through explicit calls to
+`get_recovery`, `get_readiness_trend`, `get_body_metrics`, `get_training_load_trend` or
+`get_strength_assessment`. The athlete snapshot skips these feeds. Empty feeds have
 no available data, and an error means unknown, not normal. Speediance's saved-session `personalBests`
 appear only when the corresponding flags were provided. They are not current all-time records or the
 server's own estimates; chain-mode loads can affect weight and volume flags. Credit: Ian's

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Added `get_rep_analysis`, `get_velocity_loss` and `get_strength_balance` for per-cable measurements
+  and comparisons across sets and sessions.
+- Added opt-in `get_training_load_trend` and `get_strength_assessment` reports with daily load
+  targets and an optional comparison to recent strength estimates.
 - Added `get_weekly_training_summary` for comparing training days, minutes and volume over up to 52 weeks.
 - The package now ships Python type information. CI checks the source with strict mypy and runs Ruff.
 - Invalid report responses and unusable exercise statistics pages now raise errors. The exercise

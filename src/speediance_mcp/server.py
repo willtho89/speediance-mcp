@@ -12,7 +12,18 @@ from typing import Any, Concatenate
 from mcp.server.mcpserver import MCPServer
 
 from . import __version__
-from .tools import account, calendar, coaching, exercises, health, memory_tools, offmachine, sessions, workouts
+from .tools import (
+    account,
+    calendar,
+    coaching,
+    exercises,
+    health,
+    memory_tools,
+    offmachine,
+    performance,
+    sessions,
+    workouts,
+)
 from .tools.context import App
 from .tools.errors import translate
 
@@ -78,10 +89,16 @@ UNITS — every weight is already in the account's displayUnit. Never convert.
 
 type Tool = Callable[Concatenate[App, ...], Mapping[str, object]]
 
+STRUCTURED_TOOLS: tuple[Tool, ...] = (
+    sessions.get_weekly_training_summary,
+    performance.get_rep_analysis, performance.get_velocity_loss, performance.get_strength_balance,
+    health.get_training_load_trend, health.get_strength_assessment,
+)
+
 TOOLS: tuple[Tool, ...] = (
     account.check_connection,
     sessions.get_calendar, sessions.get_session_detail, sessions.get_heart_rate, sessions.get_training_stats,
-    sessions.get_weekly_training_summary,
+    *STRUCTURED_TOOLS,
     coaching.get_athlete_snapshot, coaching.get_strength_profile, coaching.compare_sessions, coaching.suggest_load,
     coaching.get_muscle_balance,
     health.get_recovery, health.get_readiness_trend, health.get_body_metrics,
@@ -131,5 +148,5 @@ def build_server(app: App, *, allowed_tools: Iterable[str] | None = None, **mcp_
         if selected is None or fn.__name__ in selected:
             # Adding type hints would otherwise change legacy JSON text replies into
             # structured results. Opt in only for tools introduced with an output schema.
-            server.tool(structured_output=fn is sessions.get_weekly_training_summary)(bind(fn, app))
+            server.tool(structured_output=fn in STRUCTURED_TOOLS)(bind(fn, app))
     return server
