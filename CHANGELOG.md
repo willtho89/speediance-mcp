@@ -1,21 +1,27 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
-- Custom workouts reject ambiguous codes and IDs, check the account and device throughout each
-  change and verify results against the template list or calendar. Writes are never replayed
-  automatically after an authentication error.
-- Added `get_rep_analysis`, `get_velocity_loss` and `get_strength_balance` for per-cable measurements
-  and comparisons across sets and sessions.
-- Added opt-in `get_training_load_trend` and `get_strength_assessment` reports with daily load
-  targets and an optional comparison to recent strength estimates.
-- Added `get_weekly_training_summary` for comparing training days, minutes and volume over up to 52 weeks.
-- The package now ships Python type information. CI checks the source with strict mypy and runs Ruff.
-- Invalid report responses and unusable exercise statistics pages now raise errors. The exercise
-  library refreshes malformed cache entries.
-
-- New builds require Python 3.13 or newer; Python 3.10–3.12 are no longer supported.
-  CI tests the three latest stable CPython series: 3.13, 3.14 and 3.15.
+- Python 3.13 is now the minimum; Python 3.10–3.12 are no longer supported.
+  CI tests CPython 3.13, 3.14 and 3.15 ([#3](https://github.com/willtho89/speediance-mcp/pull/3), @willtho89).
+- Added six read-only analyses ([#8](https://github.com/willtho89/speediance-mcp/pull/8), @willtho89):
+  `get_weekly_training_summary` compares training days, minutes and volume across up to 52 weeks;
+  `get_rep_analysis`, `get_velocity_loss` and `get_strength_balance` report per-cable measurements
+  and comparisons; `get_training_load_trend` compares daily load with Speediance's target range;
+  `get_strength_assessment` reports regional scores and can compare recent 1RM estimates.
+  Thanks to labatt for the [community API notes](https://github.com/labatt/speediance-api/blob/main/docs/verified.md)
+  on the load and strength-score routes.
+- The wheel and source distribution ship inline types and `py.typed`. The existing 36 MCP tools
+  retain their JSON-text contracts. CI runs strict mypy and Ruff. Invalid reports and unusable
+  exercise-statistics pages now raise errors, and malformed exercise caches are refreshed (#8).
+- Custom workout changes reject ambiguous codes or IDs and incomplete inventories, keep the same
+  account and device scope, and check the result against fresh data. Writes are not automatically
+  replayed. If a change cannot be confirmed, check the app before retrying
+  ([#2](https://github.com/willtho89/speediance-mcp/pull/2) by @willtho89, integrated via #8).
+- Dependabot updated Docker Login Action to 4.8.0 ([#4](https://github.com/willtho89/speediance-mcp/pull/4)),
+  the container base to Python 3.15.3 slim-bookworm ([#5](https://github.com/willtho89/speediance-mcp/pull/5)),
+  Setup Python to 7.1.0 ([#6](https://github.com/willtho89/speediance-mcp/pull/6)) and Checkout to 7.0.1
+  ([#7](https://github.com/willtho89/speediance-mcp/pull/7)) where used by the updated workflows.
 
 ## 0.2.0
 
