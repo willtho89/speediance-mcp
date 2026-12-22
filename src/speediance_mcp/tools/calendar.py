@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections.abc import Callable
 from datetime import date as calendar_date
 from typing import Annotated
 
@@ -8,7 +7,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
 from ..models import JsonObject
-from ..speediance.api import PLAN_CALENDAR_TYPES, CatalogPageError, SpeedianceAPI
+from ..speediance.api import PLAN_CALENDAR_TYPES, CatalogPageError
 from ..speediance.client import AuthExpired, SpeedianceError
 from ._common import parse_date
 from ._template_identity import (
@@ -18,7 +17,6 @@ from ._template_identity import (
     positive_id,
     select_template,
     template_pair,
-    template_rows,
     template_write_error,
     valid_code,
 )
@@ -74,128 +72,44 @@ def _template_booking_state(entry: JsonObject, template_id: int, code: str) -> t
     return reserved, reserved if all(matches) else None
 
 
-def checked_month(api: SpeedianceAPI, month: str) -> dict[str, JsonObject]:
-    """Validate the entire response before selecting any individual day."""
-    days: dict[str, JsonObject] = {}
-    for day in api.calendar(month, require_list=True):
+def _booked_template(app: App, date: str, row: TemplateRow) -> bool:
+    month = date[:7]
+    template_id, code = template_pair(row)
+    days: set[str] = set()
+    target_states: list[bool] = []
+    for day in app.api.calendar(month, require_list=True):
         try:
             day_text = day["date"]
             if calendar_date.fromisoformat(day_text).isoformat() != day_text or day_text[:7] != month or day_text in days:
                 raise ValueError
         except (KeyError, TypeError, ValueError):
             raise SpeedianceError("Speediance returned an invalid or duplicate calendar day.") from None
-        days[day_text] = day
+        days.add(day_text)
         entries = day.get("trainingPlanList")
         if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
             raise SpeedianceError("Speediance returned invalid calendar entries.")
-    return days
-
-
-def _booked_template(app: App, date: str, row: TemplateRow) -> bool:
-    template_id, code = template_pair(row)
-    day = checked_month(app.api, date[:7]).get(date)
-    if day is None:
-        return False
-    states = [_template_booking_state(entry, template_id, code) for entry in day["trainingPlanList"]]
-    target_states = [target for _, target in states if target is not None]
-    day_flag = _calendar_flag(day, "isReservationDay")
-    if day_flag is not None and day_flag != any(reserved for reserved, _ in states):
-        raise SpeedianceError("The calendar day and its reservations disagree.")
+        if day_text == date:
+            states = [_template_booking_state(entry, template_id, code) for entry in entries]
+            target_states = [target for _, target in states if target is not None]
+            day_flag = _calendar_flag(day, "isReservationDay")
+            if day_flag is not None and day_flag != any(reserved for reserved, _ in states):
+                raise SpeedianceError("The calendar day and its reservations disagree.")
     if len(target_states) > 1:
         raise SpeedianceError("Speediance returned duplicate template bookings.")
     return target_states == [True]
 
 
-def reservation_flag(value: object) -> bool:
-    if type(value) in (bool, int, str):
-        if value in (True, "true", "1"):
-            return True
-        if value in (False, "false", "0"):
-            return False
-    raise SpeedianceError("Invalid calendar reservation state.")
-
-
-def completed_session(row: JsonObject, *, from_history: bool = False) -> bool:
-    """Only history can imply a finish, and a reservation alone never does."""
-    if positive_id(row.get("trainingId")) is None or reservation_flag(row.get("belongUserHealth", False)):
-        return False
-    reserved = reservation_flag(row.get("isReservation", False))
-    if "isFinish" in row:
-        return reservation_flag(row["isFinish"])
-    return from_history and not reserved
-
-
-def booked_course(entry: JsonObject) -> tuple[int, int] | None:
-    """Return the course ID and calendar type only for an unambiguous course row."""
-    kind, course = entry.get("type"), entry.get("courseId")
-    if (type(kind) is int and kind in PLAN_CALENDAR_TYPES and type(course) is int and course > 0
-            and not _has_calendar_id(entry, "templateId")):
-        return course, kind
-    return None
-
-
-def custom_entry(entry: JsonObject) -> bool:
-    """Calendar type 3 denotes a custom workout. Older records can omit the type."""
-    return (positive_id(entry.get("type", 3)) == 3
-            and not any(_has_calendar_id(entry, field) for field in ("courseId", "courseReservationId")))
-
-
-def _confirmed_booking(app: App, date: str, row: TemplateRow) -> bool:
-    """Require the same ID and code after a change, and an explicit, unique calendar day."""
-    ident, code = template_pair(row)
-    if template_pair(select_template(app, code)) != (ident, code):
-        raise SpeedianceError("Template identity changed during reservation.")
-    day = checked_month(app.api, date[:7]).get(date)
-    if day is None:
-        raise SpeedianceError("Missing or ambiguous target day.")
-    found = None
-    any_reserved = False
-    for entry in day["trainingPlanList"]:
-        key, value = positive_id(entry.get("templateId")), entry.get("code")
-        reserved = reservation_flag(entry.get("isReservation"))
-        any_reserved |= reserved
-        if booked_course(entry) is not None:
-            if value in (code, str(ident)):
-                raise SpeedianceError("A course and template share a calendar code.")
-            continue
-        if (key is None or not valid_code(value) or value != value.strip() or not value.isprintable()
-                or not custom_entry(entry)):
-            raise SpeedianceError("Invalid or conflicting calendar identity.")
-        if key == ident or value in (code, str(ident)) or (key is not None and str(key) == code):
-            if found is not None or (key, value) != (ident, code):
-                raise SpeedianceError("Conflicting calendar identities.")
-            if reservation_flag(entry.get("isFinish", False)):
-                raise SpeedianceError("A completed workout cannot confirm a template reservation.")
-            found = reserved
-    if "isReservationDay" in day and reservation_flag(day["isReservationDay"]) != any_reserved:
-        raise SpeedianceError("The calendar day and its reservations disagree.")
-    return found is True
-
-
 @pin_template_scope
-def _reserve_template(
-    app: App, date: str, code: str | int, add: bool, *,
-    before_write: Callable[[list[TemplateRow]], None] | None = None,
-) -> JsonObject:
+def _reserve_template(app: App, date: str, code: str | int, add: bool) -> JsonObject:
     date = parse_date(date)
-    if before_write is None:
-        row = select_template(app, code)
-    else:
-        rows = template_rows(app, for_creation=True)
-        row = select_template(app, code, rows=rows)
-        before_write(rows)
+    row = select_template(app, code)
     try:
-        receipt = app.api.reserve(date, row["code"], int(add))
+        app.api.reserve(date, row["code"], int(add))
     except SpeedianceError as exc:
         raise template_write_error(app, exc) from exc
     try:
-        if app.coach:
-            if receipt is not None and receipt is not True:
-                raise SpeedianceError("Unexpected reservation acknowledgement.")
-            booked = _confirmed_booking(app, date, row)
-        else:
-            booked = _booked_template(app, date, row)
-    except (SpeedianceError, ToolError) as exc:
+        booked = _booked_template(app, date, row)
+    except SpeedianceError as exc:
         raise ToolError(f"The calendar could not confirm the template change. {CHECK_BEFORE_RETRY}") from exc
     if booked != add:
         raise ToolError(f"The calendar did not show the requested template change. {CHECK_BEFORE_RETRY}")

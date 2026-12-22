@@ -105,12 +105,9 @@ class SpeedianceAPI:
     def profile(self) -> JsonObject:
         return _object(self.client.get("/api/app/userinfo/info"))
 
-    def history(self, start: str, end: str, *, require_list: bool = False) -> list[JsonObject]:
-        data = self.client.request("GET", "/api/mobile/v2/report/userTrainingDataRecord",
-                                   params={"startDate": start, "endDate": end},
-                                   response_check="list" if require_list else None)
-        if require_list and (not isinstance(data, list) or not all(isinstance(row, dict) for row in data)):
-            raise SpeedianceError("Speediance returned an invalid training history.")
+    def history(self, start: str, end: str) -> list[JsonObject]:
+        data = self.client.get("/api/mobile/v2/report/userTrainingDataRecord",
+                               params={"startDate": start, "endDate": end})
         rows = _rows(data)
         if data and not rows:
             raise SpeedianceError("Speediance returned unusable training history: no record objects.")

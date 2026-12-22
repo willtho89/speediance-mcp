@@ -8,7 +8,6 @@
 !src/speediance_mcp/
 !src/speediance_mcp/speediance/
 !src/speediance_mcp/tools/
-!src/speediance_mcp/coach/
 !src/speediance_mcp/**/*.py
 **/__pycache__/
 **/*.py[cod]

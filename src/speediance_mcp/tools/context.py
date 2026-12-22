@@ -30,15 +30,12 @@ class App:
         home: Path | None = None,
         *,
         mode: Literal["local", "remote"] = "local",
-        coach: bool = False,
         transport: BaseTransport | None = None,
         min_interval: float = 1.0,
         today: Callable[[], dt.date] | None = None,
     ) -> None:
         self.home = Path(home) if home else data_dir()
         self.mode = mode
-        self.coach = coach
-        self.coach_timezone = "UTC"
         self._transport = transport
         self._min_interval = min_interval
         self._today = today
@@ -61,7 +58,6 @@ class App:
                 if creds is None:
                     raise ToolError(self.login_hint)
                 client = SpeedianceClient(creds, transport=self._transport, min_interval=self._min_interval,
-                                          coach_home=self.home if self.coach else None,
                                           on_credentials=lambda c: save_credentials(c, self.home),
                                           reload_credentials=lambda: load_credentials(self.home))
                 self._api = SpeedianceAPI(client, self.home, today=self._today)
