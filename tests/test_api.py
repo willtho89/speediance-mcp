@@ -150,6 +150,21 @@ class TestAPI(unittest.TestCase):
         cached = json.loads(next(home.glob("library-*.json")).read_text(encoding="utf-8"))
         self.assertEqual(len(cached["items"]), 7)
 
+    def test_library_joins_tab_ids_across_numeric_wire_types(self):
+        tab_path = "/api/app/actionLibraryTab/list"
+        groups_path = "/api/app/actionLibraryGroup/trainingPartGroup"
+        batch_path = "/api/app/actionLibraryGroup/list"
+        api, fake, _ = self.make({
+            ("GET", tab_path): [{"id": 1, "name": "Training"}],
+            ("GET", groups_path): [{"actionLibraryGroupList": [{"id": 321}, {"id": "321"}, {"id": True}]}],
+            ("GET", batch_path): [{"id": "321", "title": "Row"}, {"title": "Partial"}],
+        })
+        row, partial = api.library()
+        self.assertEqual(row["tabName"], "Training")
+        self.assertEqual(partial["title"], "Partial")
+        (request,) = fake.calls("GET", batch_path)
+        self.assertEqual(request.url.params.get_list("ids"), ["321"])
+
     def test_stale_library_cache_is_refetched(self):
         now = {"t": 0.0}
         api, fake, _ = self.make(clock=lambda: now["t"])

@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
+from ..library import exercise_group_id
 from ..models import JsonObject
 from .client import (
     DEFAULT_LANGUAGE,
@@ -52,6 +53,10 @@ class PlanNotFound(SpeedianceError):
 
 class InvalidCoursePlan(SpeedianceError):
     """The response is not a prescription for the requested course."""
+
+
+class InvalidTemplateList(SpeedianceError):
+    """The response cannot be used as a workout template inventory."""
 
 
 def _object(data: object) -> JsonObject:
@@ -99,9 +104,12 @@ class SpeedianceAPI:
         return _object(self.client.get("/api/app/userinfo/info"))
 
     def history(self, start: str, end: str) -> list[JsonObject]:
-        rows = self.client.get("/api/mobile/v2/report/userTrainingDataRecord",
+        data = self.client.get("/api/mobile/v2/report/userTrainingDataRecord",
                                params={"startDate": start, "endDate": end})
-        return _rows(rows)
+        rows = _rows(data)
+        if data and not rows:
+            raise SpeedianceError("Speediance returned unusable training history: no record objects.")
+        return rows
 
     def history_index(self, refresh: bool = False) -> dict[int, JsonObject]:
         with self._lock:
@@ -227,10 +235,14 @@ class SpeedianceAPI:
         return _object(self._health_get("/api/mobile/homePageInfo/topIndicatorVal"))
 
     # --- templates and calendar ----------------------------------------------
-    def templates(self) -> list[JsonObject]:
+    def templates(self, *, require_list: bool = False) -> list[JsonObject]:
         data = self.client.get("/api/app/v4/customTrainingTemplate/appPage",
                                params={"pageNo": 1, "pageSize": -1, "deviceTypes": self.device_type})
-        return _rows(data)
+        if data is None and not require_list:
+            return []
+        if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
+            raise InvalidTemplateList("Speediance returned an invalid workout template list.")
+        return data
 
     def template(self, code: str) -> JsonObject | None:
         data = self.client.get("/api/app/v3/customTrainingTemplate/detailByCode", params={"code": code})
@@ -313,14 +325,15 @@ class SpeedianceAPI:
                                      params={"tabId": tab["id"], "deviceTypeList": device}, language=language))
             for group in groups:
                 for action in group.get("actionLibraryGroupList") or []:
-                    gid = action.get("id")
+                    gid = exercise_group_id(action.get("id")) if isinstance(action, dict) else None
                     if gid is not None and gid not in tab_of:
                         tab_of[gid] = tab.get("name", "")
                         order.append(gid)
         items: list[JsonObject] = []
         for start in range(0, len(order), LIBRARY_BATCH):
             for raw in self.exercise_batch(order[start:start + LIBRARY_BATCH], language=language):
-                raw.setdefault("tabName", tab_of.get(raw.get("id", 0), ""))
+                gid = exercise_group_id(raw.get("id"))
+                raw.setdefault("tabName", tab_of.get(gid, "") if gid is not None else "")
                 items.append(raw)
         return items
 

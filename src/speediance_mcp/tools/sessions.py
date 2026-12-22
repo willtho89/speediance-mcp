@@ -315,7 +315,9 @@ def get_weekly_training_summary(
     today = app.api.today()
     first = today - dt.timedelta(weeks=weeks - 1, days=today.weekday())
     buckets: list[list[JsonObject]] = [[] for _ in range(weeks)]
-    for record in app.api.history(first.isoformat(), today.isoformat()):
+    history = app.api.history(first.isoformat(), today.isoformat())
+    has_readable_date = False
+    for record in history:
         timestamp = record.get("startTime")
         if not isinstance(timestamp, str):
             continue
@@ -323,8 +325,11 @@ def get_weekly_training_summary(
             day = dt.date.fromisoformat(timestamp[:10])
         except ValueError:
             continue
+        has_readable_date = True
         if first <= day <= today:
             buckets[(day - first).days // 7].append(record)
+    if history and not has_readable_date:
+        raise ToolError("Speediance returned unusable training history: no readable session dates.")
 
     result: list[TrainingWeek] = []
     for offset, records in enumerate(buckets):

@@ -5,10 +5,10 @@ from typing import Annotated
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
-from ..library import accessory_names, summarize_exercise, variant_id
+from ..library import accessory_names, exercise_group_id, summarize_exercise, variant_id
 from ..models import JsonObject, LibraryExercise
-from ..speediance.api import PLAN_CALENDAR_TYPES, InvalidCoursePlan, PlanNotFound
-from ..speediance.client import Rejected
+from ..speediance.api import PLAN_CALENDAR_TYPES, InvalidCoursePlan, InvalidTemplateList, PlanNotFound
+from ..speediance.client import Rejected, SpeedianceError
 from ..speediance.course import course_actions, group_id, read_course
 from ..speediance.writes import (
     WorkoutMovement,
@@ -76,8 +76,9 @@ def get_workout(app: App, code: str) -> JsonObject:
     for exercise in workout["exercises"]:
         raw = variants.get(exercise["actionLibraryId"])
         if raw:
-            exercise["groupId"] = raw["id"]
-            exercise["kind"] = summarize_exercise(raw)["kind"]
+            item = summarize_exercise(raw)
+            exercise["groupId"] = item["groupId"]
+            exercise["kind"] = item["kind"]
             exercise["sets"] = sets_for_kind(exercise["kind"], exercise["sets"])
             if exercise["kind"] != "reps":
                 exercise.pop("rm_preset", None)
@@ -159,8 +160,18 @@ def _resolve_specs(
 ) -> list[WorkoutMovement]:
     if not isinstance(exercises, list) or not exercises:
         raise ToolError("exercises must be a non-empty list.")
-    raw_by_id = {raw.get("id"): raw for raw in app.api.library()}
-    variants = {str(v.get("id")): raw for raw in raw_by_id.values() for v in raw.get("actionLibraryList") or []}
+    raw_by_id: dict[int, JsonObject] = {}
+    duplicate_ids: set[int] = set()
+    variants: dict[str, int] = {}
+    for raw in app.api.library():
+        gid = exercise_group_id(raw.get("id"))
+        if gid is None:
+            continue
+        if gid in raw_by_id:
+            duplicate_ids.add(gid)
+        raw_by_id[gid] = raw
+        for variant in raw.get("actionLibraryList") or []:
+            variants[str(variant.get("id"))] = gid
     specs: list[WorkoutMovement] = []
     for number, exercise in enumerate(exercises, 1):
         if not isinstance(exercise, dict):
@@ -171,12 +182,14 @@ def _resolve_specs(
             owner = variants.get(str(pinned))
             if owner is None:
                 raise ToolError(f"exercises[{number}].actionLibraryId {pinned} isn't in the exercise library.")
-            if group_id is not None and group_id != owner["id"]:
+            if group_id is not None and group_id != owner:
                 raise ToolError(f"exercises[{number}]: actionLibraryId {pinned} belongs to group_id "
-                                f"{owner['id']}, not {group_id}.")
-            group_id = owner["id"]
+                                f"{owner}, not {group_id}.")
+            group_id = owner
         item = resolve_group(app, str(exercise.get("name") or ""), group_id or 0)
         group_id = require_group_id(item)
+        if group_id in duplicate_ids:
+            raise ToolError(f"Can't safely use group_id {group_id}: multiple library rows have that ID.")
         vid = pinned if pinned is not None else variant_id(raw_by_id.get(group_id) or {})
         if vid is None:
             raise ToolError(f"{item['name']} has no playable variant in the library.")
@@ -196,7 +209,7 @@ def _resolve_specs(
             if unused:
                 candidates = [a for a in unused if (
                     str(a.get("actionLibraryId")) == str(vid) if pinned is not None
-                    else variants.get(str(a.get("actionLibraryId")), {}).get("id") == item["groupId"]
+                    else variants.get(str(a.get("actionLibraryId"))) == group_id
                 )]
             sets = validate_sets(item["kind"], exercise.get("sets"), rest_seconds, unit=app.api.unit,
                                  matching=bool(candidates))
@@ -306,6 +319,22 @@ def _clean_name(name: object) -> str:
     return name
 
 
+def _template_inventory(app: App) -> dict[str, JsonObject]:
+    """Snapshot both kinds of identity; an existing code can be issued a new numeric ID."""
+    by_id: dict[str, JsonObject] = {}
+    codes: set[str] = set()
+    for row in app.api.templates(require_list=True):
+        raw_id, code = row.get("id"), row.get("code")
+        key = str(raw_id).lstrip("0") if isinstance(raw_id, (int, str)) else ""
+        if (not key.isascii() or not key.isdecimal() or key in by_id
+                or not isinstance(code, str) or not code.strip() or code in codes
+                or not isinstance(row.get("name"), str)):
+            raise InvalidTemplateList("Speediance returned an invalid workout template list.")
+        by_id[key] = row
+        codes.add(code)
+    return by_id
+
+
 def create_workout(app: App, name: str, exercises: list[JsonObject]) -> JsonObject:
     """Create a custom workout template. `exercises` is an ordered list of
     {"name": "..." or "group_id": N, "sets": [...], "rest_seconds": 60}. Sets by movement kind:
@@ -327,7 +356,11 @@ def create_workout(app: App, name: str, exercises: list[JsonObject]) -> JsonObje
     name = _clean_name(name)
     specs = _resolve_specs(app, exercises)
     avoided = _avoided_flags(app, specs)
-    before = {r.get("id") for r in app.api.templates()}
+    try:
+        before = _template_inventory(app)
+    except InvalidTemplateList as exc:
+        raise ToolError(str(exc)) from exc
+    before_codes = {r["code"] for r in before.values()}
     body = build_template(name, specs, unit=app.api.unit, device_type=app.api.device_type)
     try:
         app.api.save_template(body)
@@ -335,11 +368,16 @@ def create_workout(app: App, name: str, exercises: list[JsonObject]) -> JsonObje
         raise ToolError(f"Speediance rejected the workout: {exc.api_message or f'code {exc.code}'}. "
                         "If your account is at its custom-workout limit, update or delete an existing template "
                         "(ask the user before deleting).") from None
-    created = [r for r in app.api.templates() if r.get("id") not in before and r.get("name") == name]
-    if not created:
-        raise ToolError("Speediance accepted the workout but it isn't in your list yet — check list_my_workouts "
-                        "before retrying, to avoid a duplicate.")
-    return {**_verified(app, body, max(created, key=lambda r: r.get("id") or 0)), **avoided, **_fact_guard(app)}
+    unconfirmed = ("Speediance accepted the workout but the new template could not be identified — "
+                   "check list_my_workouts before retrying, to avoid a duplicate.")
+    try:
+        after = _template_inventory(app)
+    except SpeedianceError as exc:
+        raise ToolError(unconfirmed) from exc
+    created = [r for key, r in after.items() if key not in before and r["code"] not in before_codes and r["name"] == name]
+    if len(created) != 1:
+        raise ToolError(unconfirmed)
+    return {**_verified(app, body, created[0]), **avoided, **_fact_guard(app)}
 
 
 def update_workout(

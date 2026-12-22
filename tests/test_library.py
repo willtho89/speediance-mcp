@@ -15,6 +15,24 @@ class TestLibrary(unittest.TestCase):
         self.assertIsNone(item["groupId"])
         self.assertEqual(library.filter_exercises([item])[0]["name"], "Partial row")
 
+    def test_summary_normalizes_numeric_wire_values(self):
+        item = library.summarize_exercise({"id": "321", "title": "Row", "recommendedWeight": "12.5"})
+        self.assertIs(type(item["groupId"]), int)
+        self.assertEqual(item["groupId"], 321)
+        self.assertIs(type(item["recommendedWeightKg"]), float)
+        self.assertEqual(item["recommendedWeightKg"], 12.5)
+        self.assertEqual(library.filter_exercises([item], marks={321: {"mark": "avoided"}}), [])
+
+    def test_invalid_numeric_metadata_does_not_remove_search_hits(self):
+        invalid = (True, False, "oops", "NaN", "inf", "-1", [])
+        for gid, weight in [*((value, value) for value in invalid), ("1.5", 10**400)]:
+            with self.subTest(group_id=gid, weight=weight):
+                row = {"id": gid, "title": "Partial row", "recommendedWeight": weight}
+                item = library.summarize_exercise(row)
+                self.assertIsNone(item["groupId"])
+                self.assertIsNone(item["recommendedWeightKg"])
+                self.assertEqual(library.filter_exercises([item], query="partial")[0]["name"], "Partial row")
+
     def test_summarize(self):
         pulldown = next(i for i in ITEMS if i["groupId"] == 416)
         self.assertEqual(pulldown["name"], "Seated Barbell Lat Pulldown")

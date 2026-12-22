@@ -6,7 +6,7 @@ import unittest
 
 from mcp.server.mcpserver.exceptions import ToolError
 
-from speediance_mcp.server import build_server
+from speediance_mcp.server import bind, build_server
 from speediance_mcp.tools import sessions
 from tests import fixtures as fx
 from tests.helpers import make_app
@@ -25,6 +25,7 @@ class TestWeeklySummary(unittest.TestCase):
             {"startTime": "2026-09-01", "trainingId": 7},
             {"startTime": "invalid", "trainingId": 8},
             {"startTime": 20260831, "trainingId": 9},
+            None,
         ]
         app, fake = make_app(self, {("GET", fx.HISTORY_PATH): rows})
         result = sessions.get_weekly_training_summary(app, weeks=3)
@@ -67,6 +68,25 @@ class TestWeeklySummary(unittest.TestCase):
                 },
             ],
         )
+
+    def test_nonempty_unusable_history_is_an_error_not_an_empty_week(self):
+        invalid_dates = [{"startTime": "not a date"}, {"startTime": 20260831}, {"startTime": "2026-02-30"}]
+        for rows in ([None], invalid_dates, [None, *invalid_dates]):
+            with self.subTest(rows=rows):
+                app, _ = make_app(self, {("GET", fx.HISTORY_PATH): rows})
+                tool = bind(sessions.get_weekly_training_summary, app)
+                with self.assertRaisesRegex(ToolError, "unusable training history"):
+                    tool(weeks=1)
+
+    def test_no_in_range_history_still_returns_empty_weeks(self):
+        for rows in ([], [{"startTime": "2026-09-01", "trainingId": 1}, {"startTime": "invalid"}]):
+            with self.subTest(rows=rows):
+                app, _ = make_app(self, {("GET", fx.HISTORY_PATH): rows})
+                (week,) = sessions.get_weekly_training_summary(app, weeks=1)["weeks"]
+                self.assertEqual(week, {
+                    "start": "2026-08-31", "end": "2026-08-31", "sessions": 0, "trainingDays": 0,
+                    "trainingMinutes": 0, "volume": 0, "manualSessions": 0, "phoneActivities": 0,
+                })
 
     def test_invalid_span_does_not_contact_speediance(self):
         app, fake = make_app(self)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from math import isfinite
+
 from .models import JsonObject, LibraryExercise
 from .speediance.parsing import kind_of
 
@@ -21,13 +23,36 @@ def _ids(csv: object) -> list[int]:
     return [int(x) for x in str(csv or "").split(",") if x.strip().isdigit()]
 
 
+def exercise_group_id(value: object) -> int | None:
+    """Normalize a positive library ID without rounding or treating bool as int."""
+    if isinstance(value, str):
+        value = value.strip()
+        if not value.isascii() or not value.isdecimal():
+            return None
+        try:
+            value = int(value)
+        except ValueError:
+            return None
+    return value if type(value) is int and value > 0 else None
+
+
+def _recommended_weight_kg(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        weight = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return weight if isfinite(weight) and weight >= 0 else None
+
+
 def summarize_exercise(raw: JsonObject, names: dict[int, str] | None = None) -> LibraryExercise:
     names = names or {}
     main = raw.get("mainMuscleGroupList") or []
     aux = raw.get("auxiliaryMuscleGroupList") or []
     equipment_ids = _ids(raw.get("accessories"))
     return {
-        "groupId": raw.get("id"),
+        "groupId": exercise_group_id(raw.get("id")),
         "name": raw.get("title") or "",
         "category": raw.get("tabName") or "",
         "bodyParts": sorted({m.get("categoryName") for m in main if m.get("categoryName")}),
@@ -37,7 +62,7 @@ def summarize_exercise(raw: JsonObject, names: dict[int, str] | None = None) -> 
         "equipment": [names.get(i, f"accessory {i}") for i in equipment_ids],
         "unilateral": raw.get("isLeftRight") == 1,
         "kind": kind_of(raw),
-        "recommendedWeightKg": raw.get("recommendedWeight"),  # the library's recommendation is in kg
+        "recommendedWeightKg": _recommended_weight_kg(raw.get("recommendedWeight")),
     }
 
 

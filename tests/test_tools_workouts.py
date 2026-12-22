@@ -144,6 +144,91 @@ class TestWorkoutTools(unittest.TestCase):
         self.assertEqual(actions[1]["leftRight"], "1,2")
         self.assertEqual(actions[2]["level"], "12")
 
+    def test_create_rejects_malformed_inventory_before_saving(self):
+        for invalid in ([None], [None, {"id": 8000, "code": "other", "name": "Other"}],
+                        [{"code": "a" * 24, "name": "Pull Day"}]):
+            with self.subTest(invalid=invalid):
+                store = TemplateStore()
+                routes = store.routes()
+                saves = []
+
+                def accept_without_creating(request, saves=saves):
+                    saves.append(request)
+                    return True
+
+                routes[("GET", fx.TEMPLATES_PATH)] = (
+                    lambda _, store=store, saves=saves, invalid=invalid: store.rows if saves else invalid
+                )
+                routes[("POST", fx.SAVE_TEMPLATE_PATH)] = accept_without_creating
+                app, fake = make_app(self, routes)
+                exercises = [{"group_id": 321, "sets": [{"reps": 12, "weight": 30}, {"reps": 10, "weight": 40}]}]
+                with self.assertRaisesRegex(ToolError, "invalid workout template list"):
+                    workouts.create_workout(app, "Pull Day", exercises)
+                self.assertFalse([request for request in fake.requests if request.method == "POST"])
+
+    def test_create_does_not_verify_from_malformed_read_back(self):
+        for malformed in ([None], [{"name": "No identity"}]):
+            with self.subTest(malformed=malformed):
+                store = TemplateStore()
+                routes = store.routes()
+                routes[("GET", fx.TEMPLATES_PATH)] = (
+                    lambda _, store=store, malformed=malformed: store.rows + (malformed if store.posts else [])
+                )
+                app, fake = make_app(self, routes)
+                with self.assertRaisesRegex(ToolError, "check list_my_workouts before retrying"):
+                    workouts.create_workout(app, "Push", PUSH[:1])
+                self.assertEqual(len(fake.calls("POST", fx.SAVE_TEMPLATE_PATH)), 1)
+                self.assertFalse(fake.calls("GET", fx.TEMPLATE_DETAIL_PATH))
+
+    def test_create_verifies_after_a_valid_empty_inventory(self):
+        store = TemplateStore()
+        store.rows.clear()
+        app, fake = make_app(self, store.routes())
+        result = workouts.create_workout(app, "First workout", PUSH[:1])
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["id"], 9002)
+        self.assertEqual(len(fake.calls("POST", fx.SAVE_TEMPLATE_PATH)), 1)
+
+    def test_create_does_not_count_an_existing_code_as_new_if_its_id_changes(self):
+        store = TemplateStore()
+        routes = store.routes()
+
+        def reinsert_without_creating(request):
+            store.rows[0]["id"] = store.details["a" * 24]["id"] = 9002
+            return True
+
+        routes[("POST", fx.SAVE_TEMPLATE_PATH)] = reinsert_without_creating
+        app, fake = make_app(self, routes)
+        exercises = [{"group_id": 321, "sets": [{"reps": 12, "weight": 30}, {"reps": 10, "weight": 40}]}]
+        with self.assertRaisesRegex(ToolError, "check list_my_workouts before retrying"):
+            workouts.create_workout(app, "Pull Day", exercises)
+        self.assertEqual(len(fake.calls("POST", fx.SAVE_TEMPLATE_PATH)), 1)
+
+    def test_create_resolves_variants_under_a_string_group_id(self):
+        for pinned in ({}, {"actionLibraryId": 3210}):
+            with self.subTest(pinned=pinned):
+                store = TemplateStore()
+                routes = store.routes()
+                routes[("GET", "/api/app/actionLibraryGroup/list")] = [{**fx.LIBRARY[0], "id": "321"}]
+                app, _ = make_app(self, routes)
+                spec = {"group_id": 321, "sets": [{"reps": 8, "weight": 50}], **pinned}
+                result = workouts.create_workout(app, "Typed row", [spec])
+                self.assertTrue(result["verified"])
+                (action,) = store.posts[0]["actionLibraryList"]
+                self.assertEqual(action["actionLibraryId"], 3210)
+                self.assertIs(type(workouts.get_workout(app, result["code"])["exercises"][0]["groupId"]), int)
+
+    def test_create_rejects_duplicate_normalized_group_ids(self):
+        store = TemplateStore()
+        routes = store.routes()
+        second = {**fx.LIBRARY[0], "id": "321", "actionLibraryList": [{"id": 3211}]}
+        routes[("GET", "/api/app/actionLibraryGroup/list")] = [fx.LIBRARY[0], second]
+        app, fake = make_app(self, routes)
+        spec = {"group_id": 321, "sets": [{"reps": 8, "weight": 50}]}
+        with self.assertRaisesRegex(ToolError, "multiple library rows"):
+            workouts.create_workout(app, "Ambiguous ID", [spec])
+        self.assertFalse(fake.calls("POST", fx.SAVE_TEMPLATE_PATH))
+
     def test_create_flags_avoided_exercises(self):
         store = TemplateStore()
         app, _ = make_app(self, store.routes())
