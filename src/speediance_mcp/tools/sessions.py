@@ -63,9 +63,9 @@ def get_calendar(app: App, month: str) -> JsonObject:
     is listed per day under otherActivities — count it in weekly load, but it isn't a gym session.
     Speediance only holds what the phone synced; other sources (e.g. a wellness app) may have more."""
     month, first, last = parse_month(month)
-    days = [d for d in app.api.calendar(month) if isinstance(d, dict) and d.get("date")]
+    days = [d for d in app.api.calendar(month, require_list=app.coach) if isinstance(d, dict) and d.get("date")]
     by_date = {d["date"]: d for d in days}
-    for record in app.api.history(first, last):
+    for record in app.api.history(first, last, require_list=app.coach):
         date = str(record.get("startTime", ""))[:10]
         if app.coach:
             # Inspect the original flags before projecting a history row as finished.

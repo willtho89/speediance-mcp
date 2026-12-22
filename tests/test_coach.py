@@ -9,12 +9,13 @@ from dataclasses import replace
 from datetime import date, datetime, time
 from unittest.mock import patch
 
+import httpx2
 from mcp.server.mcpserver.exceptions import ToolError
 
 from speediance_mcp.coach import followup, tools, watch
 from speediance_mcp.coach.server import endpoint, serve, training_server
 from speediance_mcp.coach.settings import Jobs
-from speediance_mcp.speediance.client import AuthExpired
+from speediance_mcp.speediance.client import AuthExpired, SpeedianceError
 from speediance_mcp.tools.context import App
 from tests import fixtures as fx
 from tests.helpers import CREDS, api_error, make_app
@@ -283,6 +284,32 @@ class TestJobs(unittest.TestCase):
                 history.append(malformed)
                 followup.run(app, noon(today), settings, {}, lambda _: None)
                 self.assert_no_posts(fake)
+
+    def test_partial_or_failed_history_stops_status_and_each_automatic_write(self):
+        from speediance_mcp.coach import jobs
+
+        for status, metadata in ((206, {}), (200, {"hasMore": True}), (200, {"success": False}),
+                                 (200, {"pagination": {"total": 2}})):
+            for derive, after_create in ((False, False), (True, False), (True, True)):
+                with self.subTest(status=status, metadata=metadata, derive=derive, after_create=after_create):
+                    app, fake, settings, today, history, store = self.followup_fixture(derive=derive)
+
+                    def response(req, history=history, fake=fake, store=store, after=after_create,
+                                 status=status, metadata=metadata):
+                        if not fake.calls("GET", fx.TEMPLATES_PATH) or (after and not store.posts):
+                            return history
+                        return httpx2.Response(status, json={"code": 0, "data": history, **metadata})
+
+                    fake.routes["GET", fx.HISTORY_PATH] = response
+                    followup.run(app, noon(today), settings, {}, lambda _: None)
+                    self.assertEqual(len(store.posts), int(after_create))
+                    self.assertFalse(fake.calls("POST", fx.RESERVE_PATH))
+                    with self.assertRaises(SpeedianceError):
+                        jobs.run(app, settings, "status", str(today))
+                    with self.assertRaises(SpeedianceError):
+                        tools.get_calendar(app, "2026-09")
+                    with self.assertRaises(SpeedianceError):
+                        watch.review(app, today, settings, None)
 
     def test_calendar_reservation_day_without_plans_is_not_clear(self):
         app, fake, settings, today, _, _ = self.followup_fixture(derive=True)

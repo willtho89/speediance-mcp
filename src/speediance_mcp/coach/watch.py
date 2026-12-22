@@ -73,7 +73,7 @@ def suggestion(current: Session, previous: Session, messages: Messages) -> tuple
 def review(app: App, today: date, settings: Jobs, state: JsonObject | None) -> tuple[JsonObject, str]:
     zone = ZoneInfo(settings.timezone)
     sessions: dict[int, tuple[datetime, JsonObject]] = {}
-    for record in app.api.history(str(today - timedelta(days=35)), str(today)):
+    for record in app.api.history(str(today - timedelta(days=35)), str(today), require_list=True):
         if not completed_session(record, from_history=True) or str(record.get("type")) == str(MANUAL_TYPE):
             continue
         try:
