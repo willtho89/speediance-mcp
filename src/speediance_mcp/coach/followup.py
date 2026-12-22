@@ -54,9 +54,11 @@ def finished(records: list[tuple[datetime, JsonObject]], settings: Jobs, now: da
 
 
 def entries(api: SpeedianceAPI, source: Source, last: date, zone: ZoneInfo) -> Iterator[tuple[date, list[JsonObject]]]:
-    day = source.day
+    # Like the history feed, a UTC calendar can file a local start one day
+    # either side of the window. Load those months without requiring padding days.
+    day = source.day - DAY
     months: dict[str, dict[str, JsonObject]] = {}
-    while day <= last:
+    while day <= last + DAY:
         month = day.strftime("%Y-%m")
         if month not in months:
             months[month] = calendar.checked_month(api, month)
@@ -70,6 +72,9 @@ def entries(api: SpeedianceAPI, source: Source, last: date, zone: ZoneInfo) -> I
                         local = local_start(plan["startTime"], zone).date()
                         if local != recorded and (source.day <= recorded <= last or source.day <= local <= last):
                             raise ValueError("Calendar start conflicts with the local training day.")
+        if not source.day <= day <= last:
+            day += DAY
+            continue
         row = months[month].get(str(day))
         if row is None:
             raise ValueError("Incomplete calendar.")

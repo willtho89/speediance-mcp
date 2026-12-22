@@ -445,6 +445,37 @@ class TestJobs(unittest.TestCase):
                     self.assertEqual(len(store.posts), int(derive and (allowed or after)))
                     self.assertEqual(len(fake.calls("POST", fx.RESERVE_PATH)), int(allowed))
 
+    def test_adjacent_utc_month_checked_before_creation_and_booking(self):
+        for zone, day, adjacent, conflict, free in (
+            ("America/New_York", date(2026, 8, 30), "2026-09-01", "01:15Z", "10:00Z"),
+            ("Europe/Berlin", date(2026, 9, 1), "2026-08-31", "22:15Z", "10:00Z"),
+        ):
+            target = day + followup.DAY
+            for derive, after in ((False, False), (True, False), (True, True)):
+                for stamp in (conflict, free):
+                    with self.subTest(zone=zone, derive=derive, after=after, stamp=stamp):
+                        app, fake, settings, _, history, store = self.followup_fixture(
+                            derive=derive, days=(str(day), str(target)))
+                        settings.timezone = zone
+                        settings.schedule = {day.weekday(): "Pull Day", target.weekday(): "Example"}
+                        if derive:
+                            settings.derive.source, settings.derive.target = day.weekday(), target.weekday()
+                        history[0].update(startTime=f"{day}T11:00", endTime=f"{day}T12:00")
+                        month = fake.routes["GET", MONTH_PATH]
+
+                        def calendar(req, month=month, store=store, after=after, adjacent=adjacent, stamp=stamp):
+                            rows = month(req)
+                            if not after or store.posts:
+                                for row in rows:
+                                    if row["date"] == adjacent:
+                                        row["trainingPlanList"] = [{"isReservation": 1, "startTime": f"{adjacent}T{stamp}"}]
+                            return rows
+
+                        fake.routes["GET", MONTH_PATH] = calendar
+                        followup.run(app, noon(target), settings, {}, lambda _: None)
+                        self.assertEqual(len(store.posts), int(derive and (stamp == free or after)))
+                        self.assertEqual(len(fake.calls("POST", fx.RESERVE_PATH)), int(stamp == free))
+
     def test_ambiguous_today_history_blocks_both_writes(self):
         for malformed in (None, "unknown", {"title": "Other Custom Workout"}, {"startTime": "not a date"}):
             with self.subTest(malformed=malformed):
