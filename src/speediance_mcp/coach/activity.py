@@ -98,18 +98,10 @@ def completed(
             rejected.add(ident)
             uncertain = True
 
-    for entry in api.calendar(first.strftime("%Y-%m"), require_list=True):
-        try:
-            day = date.fromisoformat(entry["date"])
-        except (KeyError, TypeError, ValueError):
-            uncertain = True
-            continue
+    for text, entry in calendar.checked_month(api, first.strftime("%Y-%m")).items():
+        day = date.fromisoformat(text)
         if first <= day <= last:
-            plans = entry.get("trainingPlanList")
-            if not isinstance(plans, list) or not all(isinstance(p, dict) for p in plans):
-                uncertain = True
-                continue
-            for plan in plans:
+            for plan in entry["trainingPlanList"]:
                 add(day, plan, from_history=False)
     for stamp, record in history(api, first, last, zone):
         add(stamp.date(), record, from_history=True)

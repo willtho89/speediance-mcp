@@ -120,6 +120,19 @@ class TestCoach(unittest.TestCase):
             fake.routes["GET", MONTH_PATH] = [{"date": DATE, "trainingPlanList": plans}]
             self.assertTrue(action(app, DATE, item["code"])["verified"])
 
+    def test_ambiguous_month_cannot_confirm_removal(self):
+        for alias in (DATE, "20260901", "2026-W36-2", "2026-08-31", None):
+            with self.subTest(alias=alias):
+                app, fake = setup(self)
+                item = {"templateId": 9001, "code": "a" * 24, "isReservation": True}
+                fake.routes["GET", MONTH_PATH] = [
+                    {"date": DATE, "trainingPlanList": []}, {"date": alias, "trainingPlanList": [item]},
+                ]
+                fake.routes["POST", fx.RESERVE_PATH] = True
+                with self.assertRaisesRegex(ToolError, "could not confirm"):
+                    tools.unschedule_workout(app, DATE, item["code"])
+                self.assertEqual(len(fake.calls("POST", fx.RESERVE_PATH)), 1)
+
     def test_missing_template_after_reservation_warns_against_retry(self):
         for action in (tools.schedule_workout, tools.unschedule_workout):
             app, fake = setup(self)
@@ -360,6 +373,23 @@ class TestJobs(unittest.TestCase):
                         tools.get_calendar(app, "2026-09")
                     with self.assertRaises(SpeedianceError):
                         watch.review(app, noon(today), settings, None)
+
+    def test_duplicate_or_noncanonical_calendar_dates_block_both_writes(self):
+        for derive in (False, True):
+            for alias in (DATE, "20260901", "2026-W36-2", "2026-08-31", None):
+                with self.subTest(derive=derive, alias=alias):
+                    app, fake, settings, today, _, _ = self.followup_fixture(derive=derive)
+                    month = fake.routes["GET", MONTH_PATH]
+
+                    def ambiguous(req, month=month, alias=alias):
+                        rows = month(req)
+                        if req.url.params["date"] == "2026-09":
+                            rows.append({"date": alias, "trainingPlanList": [{"isReservation": True}]})
+                        return rows
+
+                    fake.routes["GET", MONTH_PATH] = ambiguous
+                    followup.run(app, noon(today), settings, {}, lambda _: None)
+                    self.assert_no_posts(fake)
 
     def test_calendar_reservation_day_without_plans_is_not_clear(self):
         app, fake, settings, today, _, _ = self.followup_fixture(derive=True)

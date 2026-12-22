@@ -59,8 +59,8 @@ def get_planned_workouts(app: App, month: str) -> JsonObject:
     """List workout reservations for YYYY-MM without importing health data."""
     month, _, _ = parse_month(month)
     planned = []
-    for day in app.api.calendar(month, require_list=True):
-        for plan in day.get("trainingPlanList") or []:
+    for day in calendar.checked_month(app.api, month).values():
+        for plan in day["trainingPlanList"]:
             if "isReservation" in plan and calendar.reservation_flag(plan["isReservation"]):
                 planned.append({"date": day["date"], **_only(plan, "code", "templateId", "title")})
     return {"month": month, "workouts": planned}

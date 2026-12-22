@@ -50,18 +50,15 @@ def finished(records: list[tuple[datetime, JsonObject]], settings: Jobs, now: da
 
 
 def entries(api: SpeedianceAPI, day: date, last: date) -> Iterator[tuple[date, list[JsonObject]]]:
-    months: dict[str, list[JsonObject]] = {}
+    months: dict[str, dict[str, JsonObject]] = {}
     while day <= last:
         month = day.strftime("%Y-%m")
         if month not in months:
-            months[month] = api.calendar(month, require_list=True)
-        matches = [row for row in months[month] if row.get("date") == str(day)]
-        if len(matches) != 1:
+            months[month] = calendar.checked_month(api, month)
+        row = months[month].get(str(day))
+        if row is None:
             raise ValueError("Incomplete calendar.")
-        row = matches[0]
-        plans = row.get("trainingPlanList")
-        if not isinstance(plans, list) or not all(isinstance(p, dict) for p in plans):
-            raise ValueError("Incomplete calendar.")
+        plans = row["trainingPlanList"]
         if "isReservationDay" in row and calendar.reservation_flag(row["isReservationDay"]) and not plans:
             raise ValueError("Calendar day indicates a reservation but gives no plans.")
         yield day, plans
