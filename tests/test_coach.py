@@ -6,7 +6,7 @@ import json
 import sys
 import unittest
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import date, datetime, time
 from unittest.mock import patch
 
 from mcp.server.mcpserver.exceptions import ToolError
@@ -21,6 +21,10 @@ from tests.helpers import CREDS, api_error, make_app
 from tests.test_client import BYPASS, PROFILE, VERIFY
 from tests.test_template_identity import DATE, MONTH_PATH
 from tests.test_tools_workouts import PUSH, TemplateStore
+
+
+def noon(day):
+    return datetime.combine(day, time(12))
 
 
 def setup(test, routes=None, creds=CREDS):
@@ -250,7 +254,7 @@ class TestJobs(unittest.TestCase):
                 with self.subTest(derive=derive, flags=flags):
                     app, fake, settings, today, history, _ = self.followup_fixture(derive=derive)
                     history[0].update(flags)
-                    followup.run(app, today, settings, {}, lambda _: None)
+                    followup.run(app, noon(today), settings, {}, lambda _: None)
                     self.assert_no_posts(fake)
 
     def test_unfinished_history_still_blocks_the_target_day(self):
@@ -258,7 +262,7 @@ class TestJobs(unittest.TestCase):
             app, fake, settings, today, history, _ = self.followup_fixture(derive=derive)
             history.append(dict(history[0], trainingId=5010, title="Other", startTime=f"{today}T10:00",
                                 isReservation=True, isFinish=0))
-            followup.run(app, today, settings, {}, lambda _: None)
+            followup.run(app, noon(today), settings, {}, lambda _: None)
             self.assert_no_posts(fake)
 
     def test_today_history_with_an_unrelated_title_blocks_both_writes(self):
@@ -268,7 +272,7 @@ class TestJobs(unittest.TestCase):
                 settings.timezone = "Europe/Berlin"
                 history.append(dict(history[0], trainingId=5010, title="Other Custom Workout",
                                     startTime="2026-08-31T22:15:00+00:00", endTime="2026-08-31T23:00:00+00:00"))
-                self.assertEqual(followup.run(app, today, settings, {}, lambda _: None), "")
+                self.assertEqual(followup.run(app, noon(today), settings, {}, lambda _: None), "")
                 self.assert_no_posts(fake)
 
     def test_ambiguous_today_history_blocks_both_writes(self):
@@ -276,7 +280,7 @@ class TestJobs(unittest.TestCase):
             with self.subTest(malformed=malformed):
                 app, fake, settings, today, history, _ = self.followup_fixture(derive=True)
                 history.append(malformed)
-                followup.run(app, today, settings, {}, lambda _: None)
+                followup.run(app, noon(today), settings, {}, lambda _: None)
                 self.assert_no_posts(fake)
 
     def test_calendar_reservation_day_without_plans_is_not_clear(self):
@@ -288,7 +292,7 @@ class TestJobs(unittest.TestCase):
                     for row in calendar(req)]
 
         fake.routes["GET", MONTH_PATH] = inconsistent_calendar
-        followup.run(app, today, settings, {}, lambda _: None)
+        followup.run(app, noon(today), settings, {}, lambda _: None)
         self.assert_no_posts(fake)
 
     def test_fresh_history_is_checked_at_both_write_boundaries(self):
@@ -302,16 +306,63 @@ class TestJobs(unittest.TestCase):
                     return store.rows
 
                 fake.routes["GET", fx.TEMPLATES_PATH] = templates
-                followup.run(app, today, settings, {}, lambda _: None)
+                followup.run(app, noon(today), settings, {}, lambda _: None)
                 self.assert_no_posts(fake)
+
+    def test_recheck_source_before_each_automatic_write(self):
+        for derive in (False, True):
+            for when in (datetime(2026, 8, 31, 13), datetime(2026, 9, 1, 10)):
+                for change in (None, {"isFinish": 0, "isReservation": True}, {"trainingId": 5010},
+                               {"endTime": "2026-09-01T10:01"}, {"title": "Example"}):
+                    with self.subTest(derive=derive, when=when, change=change):
+                        app, fake, settings, _, history, store = self.followup_fixture(derive=derive)
+
+                        def inventory(req, history=history, store=store, change=change):
+                            if change is None:
+                                history.clear()
+                            else:
+                                history[0].update(change)
+                            return store.rows
+
+                        fake.routes["GET", fx.TEMPLATES_PATH] = inventory
+                        followup.run(app, when, settings, {}, lambda _: None)
+                        self.assert_no_posts(fake)
+
+    def test_source_revoked_after_creation_blocks_booking(self):
+        app, fake, settings, today, history, store = self.followup_fixture(derive=True)
+
+        def save(req):
+            receipt = store.save(req)
+            history[0].update(isFinish=0, isReservation=True)
+            return receipt
+
+        fake.routes["POST", fx.SAVE_TEMPLATE_PATH] = save
+        followup.run(app, noon(today), settings, {}, lambda _: None)
+        self.assertEqual([r.url.path for r in fake.requests if r.method == "POST"], [fx.SAVE_TEMPLATE_PATH])
+
+    def test_end_must_have_passed_in_local_time_including_overnight_sessions(self):
+        for start, end, booked in (("2026-08-31T23:45", "2026-09-02T12:00", False),
+                                   ("2026-08-31T23:45", "2026-09-01T00:31", False),
+                                   ("2026-08-31T21:45Z", "2026-08-31T22:31Z", False),
+                                   ("2026-08-31T23:45", "2026-09-01T00:20", True),
+                                   ("2026-08-31T21:45Z", "2026-08-31T22:20Z", True)):
+            with self.subTest(end=end):
+                app, fake, settings, _, history, _ = self.followup_fixture(derive=True)
+                settings.timezone = "Europe/Berlin"
+                history[0].update(startTime=start, endTime=end)
+                result = followup.run(app, datetime(2026, 9, 1, 0, 30), settings, {}, lambda _: None)
+                if booked:
+                    self.assertIn("Booked", result)
+                else:
+                    self.assert_no_posts(fake)
 
     def test_clear_day_with_stable_inventory_allows_one_creation_and_booking(self):
         app, fake, settings, today, _, _ = self.followup_fixture(derive=True)
         state = {}
-        self.assertIn("Booked", followup.run(app, today, settings, state, lambda _: None))
+        self.assertIn("Booked", followup.run(app, noon(today), settings, state, lambda _: None))
         self.assertEqual(state["status"], "booked")
         self.assertIsNone(state["pending_write"])
-        self.assertEqual(followup.run(app, today, settings, state, lambda _: None), "")
+        self.assertEqual(followup.run(app, noon(today), settings, state, lambda _: None), "")
         self.assertEqual([r.url.path for r in fake.requests if r.method == "POST"],
                          [fx.SAVE_TEMPLATE_PATH, fx.RESERVE_PATH])
 
@@ -320,11 +371,11 @@ class TestJobs(unittest.TestCase):
             with self.subTest(weights=weights):
                 app, fake, settings, today, _, store = self.followup_fixture(derive=True)
                 store.details["a" * 24]["actionLibraryList"][0]["weights"] = weights
-                followup.run(app, today, settings, {}, lambda _: None)
+                followup.run(app, noon(today), settings, {}, lambda _: None)
                 self.assert_no_posts(fake)
         app, _, settings, today, _, store = self.followup_fixture(derive=True)
         store.details["a" * 24]["actionLibraryList"][0]["weights"] = "30,0"
-        self.assertIn("Booked", followup.run(app, today, settings, {}, lambda _: None))
+        self.assertIn("Booked", followup.run(app, noon(today), settings, {}, lambda _: None))
         self.assertEqual([float(v) for v in store.posts[0]["actionLibraryList"][0]["weights"].split(",")], [30, 0, 0])
 
     def test_copy_rejects_conflicting_per_set_rests_before_either_write(self):
@@ -334,7 +385,7 @@ class TestJobs(unittest.TestCase):
                 source = store.details["a" * 24]["actionLibraryList"][0]
                 source.update(breakTime="20,30", breakTime2=alternate)
                 state = {}
-                followup.run(app, today, settings, state, lambda _: None)
+                followup.run(app, noon(today), settings, state, lambda _: None)
                 self.assertEqual(state["status"], "review")
                 self.assert_no_posts(fake)
 
@@ -348,7 +399,7 @@ class TestJobs(unittest.TestCase):
                 source.pop("breakTime", None)
                 source.pop("breakTime2", None)
                 source.update(rests)
-                self.assertIn("Booked", followup.run(app, today, settings, {}, lambda _: None))
+                self.assertIn("Booked", followup.run(app, noon(today), settings, {}, lambda _: None))
                 self.assertEqual([r.url.path for r in fake.requests if r.method == "POST"],
                                  [fx.SAVE_TEMPLATE_PATH, fx.RESERVE_PATH])
                 saved = store.posts[0]["actionLibraryList"][0]
@@ -365,7 +416,7 @@ class TestJobs(unittest.TestCase):
                 group = change.get("actionLibraryId", 3210) // 10
                 settings.derive.expected = [(group, 2)]
                 settings.derive.desired = [(group, 3)]
-                followup.run(app, today, settings, {}, lambda _: None)
+                followup.run(app, noon(today), settings, {}, lambda _: None)
                 self.assert_no_posts(fake)
 
     def test_copy_preserves_time_and_repetition_units(self):
@@ -379,7 +430,7 @@ class TestJobs(unittest.TestCase):
                               countType=f"{method},{method}", level="3,4" if group == 700 else "0,0")
                 if method == "2":
                     source["weights"] = "0,0"
-                self.assertIn("Booked", followup.run(app, today, settings, {}, lambda _: None))
+                self.assertIn("Booked", followup.run(app, noon(today), settings, {}, lambda _: None))
                 saved = store.posts[0]["actionLibraryList"][0]
                 for key in ("completionMethod", "countType"):
                     self.assertEqual(saved[key], ",".join([method] * 3))
@@ -389,7 +440,7 @@ class TestJobs(unittest.TestCase):
             with self.subTest(change=change):
                 app, fake, settings, today, _, store = self.followup_fixture(derive=True)
                 store.details["a" * 24].update(change)
-                followup.run(app, today, settings, {}, lambda _: None)
+                followup.run(app, noon(today), settings, {}, lambda _: None)
                 self.assert_no_posts(fake)
 
     def test_conflicting_creation_detail_holds_booking(self):
@@ -402,7 +453,7 @@ class TestJobs(unittest.TestCase):
                     return receipt
                 fake.routes["POST", fx.SAVE_TEMPLATE_PATH] = save
                 state = {}
-                followup.run(app, today, settings, state, lambda _: None)
+                followup.run(app, noon(today), settings, state, lambda _: None)
                 self.assertEqual(state["pending_write"]["operation"], "create")
                 self.assertEqual([r.url.path for r in fake.requests if r.method == "POST"], [fx.SAVE_TEMPLATE_PATH])
 
@@ -422,7 +473,7 @@ class TestJobs(unittest.TestCase):
                     return store.rows
 
                 fake.routes["GET", fx.TEMPLATES_PATH] = inventory
-                followup.run(app, today, settings, {}, lambda _: None)
+                followup.run(app, noon(today), settings, {}, lambda _: None)
                 self.assertEqual(calls, 3)
                 self.assert_no_posts(fake)
 
@@ -441,7 +492,7 @@ class TestJobs(unittest.TestCase):
                     return store.rows
 
                 fake.routes["GET", fx.TEMPLATES_PATH] = templates
-                followup.run(app, today, settings, {}, lambda _: None)
+                followup.run(app, noon(today), settings, {}, lambda _: None)
                 self.assertGreaterEqual(calls, 3)
                 self.assert_no_posts(fake)
 
@@ -466,7 +517,7 @@ class TestJobs(unittest.TestCase):
                     return store.rows
 
                 fake.routes["GET", fx.TEMPLATES_PATH] = inventory
-                followup.run(app, today, settings, {}, lambda _: None)
+                followup.run(app, noon(today), settings, {}, lambda _: None)
                 self.assertGreaterEqual(calls, 2)
                 self.assert_no_posts(fake)
 
@@ -546,7 +597,7 @@ class TestJobs(unittest.TestCase):
         fake.routes["POST", fx.RESERVE_PATH] = api_error(91, "expired")
         saved = []
         def attempt(state):
-            return followup.run(app, fx.TODAY, settings, state, lambda s: saved.append(s.copy()))
+            return followup.run(app, noon(fx.TODAY), settings, state, lambda s: saved.append(s.copy()))
         self.assertIn("unconfirmed", attempt({}))
         self.assertEqual([s["status"] for s in saved], ["booking", "review"])
         self.assertEqual(attempt(saved[-1]), "")

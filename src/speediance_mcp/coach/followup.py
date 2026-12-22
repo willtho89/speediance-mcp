@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterator
 from datetime import UTC, date, datetime, timedelta
+from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
 from mcp.server.mcpserver.exceptions import ToolError
@@ -17,6 +18,15 @@ from ..tools.context import App
 from .settings import Jobs
 
 DAY = timedelta(days=1)
+
+
+class Source(NamedTuple):
+    day: date
+    ident: int
+    title: str
+    start: str
+    end: str
+    duration: int
 
 
 def _session_start(row: JsonObject, zone: ZoneInfo) -> datetime:
@@ -37,7 +47,7 @@ def _history(api: SpeedianceAPI, first: date, last: date, zone: ZoneInfo) -> Ite
             yield start, row
 
 
-def finished(records: list[tuple[datetime, JsonObject]], settings: Jobs) -> tuple[date, int] | None:
+def finished(records: list[tuple[datetime, JsonObject]], settings: Jobs, now: datetime) -> Source | None:
     candidates = []
     for start, row in records:
         ident = positive_id(row.get("trainingId"))
@@ -51,13 +61,14 @@ def finished(records: list[tuple[datetime, JsonObject]], settings: Jobs) -> tupl
         end = datetime.fromisoformat(end_text)
         if (end.tzinfo is None) != (start.tzinfo is None):
             raise ValueError("Inconsistent source session timestamps.")
-        if end.tzinfo is not None:
-            elapsed = end.astimezone(UTC) - start.astimezone(UTC)
-        else:
-            elapsed = end - start
-        if elapsed <= timedelta(0):
-            raise ValueError("Inconsistent source session timestamps.")
-        candidates.append((start.date(), ident))
+        if end.tzinfo is None:
+            start = start.replace(tzinfo=now.tzinfo)
+            end = end.replace(tzinfo=now.tzinfo)
+        if not start.astimezone(UTC) < end.astimezone(UTC) <= now.astimezone(UTC):
+            raise ValueError("Unfinished or inconsistent source session.")
+        candidates.append(Source(start.date(), ident, row["title"], start.isoformat(), end.isoformat(), duration))
+    if len({s.ident for s in candidates}) != len(candidates):
+        raise ValueError("Ambiguous source history.")
     return max(candidates, default=None)
 
 
@@ -150,7 +161,7 @@ def write_blocked(state: JsonObject, save: Callable[[JsonObject], None]) -> bool
     return False
 
 
-def run(app: App, today: date, settings: Jobs, state: JsonObject, save: Callable[[JsonObject], None]) -> str:
+def run(app: App, now: datetime, settings: Jobs, state: JsonObject, save: Callable[[JsonObject], None]) -> str:
     messages = settings.messages
     if write_blocked(state, save):
         return ""
@@ -162,14 +173,16 @@ def run(app: App, today: date, settings: Jobs, state: JsonObject, save: Callable
         return message
 
     zone = ZoneInfo(settings.timezone)
+    now = now.astimezone(zone) if now.tzinfo else now.replace(tzinfo=zone)
+    today = now.date()
     try:
         history = list(_history(app.api, today - DAY, today, zone))
-        source = finished(history, settings)
+        source = finished(history, settings, now)
     except (SpeedianceError, ValueError, OverflowError):
         return ""
-    if not source or state.get("day", "") >= str(source[0]):
+    if not source or state.get("day", "") >= str(source.day):
         return ""
-    day, ident = source
+    day, ident = source.day, source.ident
     target = day + DAY
     while target.weekday() not in settings.schedule:
         target += DAY
@@ -185,20 +198,24 @@ def run(app: App, today: date, settings: Jobs, state: JsonObject, save: Callable
         mark(status)
 
     def occupied() -> bool:
+        # The source can disappear or be reclassified between the two writes.
         try:
-            for when, plans in entries(app.api, day + DAY, target):
-                if (when == target and plans) or any(not calendar.reservation_flag(p.get("isFinish")) for p in plans):
+            for when, plans in entries(app.api, day, target):
+                if when == day:
+                    if any(str(p.get("trainingId")) == str(ident) and not calendar.completed_session(p)
+                           for p in plans):
+                        return True
+                elif (when == target and plans) or any(not calendar.reservation_flag(p.get("isFinish")) for p in plans):
                     return True
-            last = min(today, target)
-            if day < last and next(_history(app.api, day + DAY, last, zone), None) is not None:
+            fresh = list(_history(app.api, today - DAY, today, zone))
+            if finished(fresh, settings, now) != source:
                 return True
+            if sum(positive_id(r.get("trainingId")) == ident for _, r in fresh) != 1:
+                return True
+            return any(day < start.date() <= target for start, _ in fresh)
         except (SpeedianceError, ValueError, OverflowError):
             return True
-        return False
 
-    _, completed = next(entries(app.api, day, day))
-    if any(str(p.get("trainingId")) == str(ident) and not calendar.completed_session(p) for p in completed):
-        return ""
     if any(day < start.date() <= target for start, _ in history) or occupied():
         return mark("occupied")
     if workouts._fact_guard(app) or any(row.get("mark") == "avoided" for row in app.memory.marks().values()):

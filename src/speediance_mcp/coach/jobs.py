@@ -53,7 +53,7 @@ def run(app: App, settings: Jobs, role: str, *args: str) -> str:
         raise ValueError("Unknown job.")
     messages = []
     failed = False
-    today = datetime.now(ZoneInfo(settings.timezone)).date()
+    now = datetime.now(ZoneInfo(settings.timezone))
     with (settings.state / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if role == "followup":
@@ -78,14 +78,14 @@ def run(app: App, settings: Jobs, role: str, *args: str) -> str:
                 else:
                     app.api.profile()
                     with app.api.client.pin_template_scope():
-                        messages.append(followup.run(app, today, settings, state, persist))
+                        messages.append(followup.run(app, now, settings, state, persist))
             except Exception as exc:
                 print("followup", type(exc).__name__, file=sys.stderr)
                 failed = True
         path = settings.state / "seen.json"
         try:
             previous = json.loads(path.read_bytes()) if path.exists() else None
-            updated, message = watch.review(app, today, settings, previous)
+            updated, message = watch.review(app, now.date(), settings, previous)
             if updated != previous:
                 save(path, updated)
             messages.append(message)
