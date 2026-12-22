@@ -10,10 +10,9 @@ from pydantic import Field
 
 from ..models import JsonObject
 from ..server import Tool
-from ..speediance.api import PLAN_CALENDAR_TYPES
 from ..tools import account, calendar, coaching, exercises, memory_tools, offmachine, sessions, workouts
 from ..tools._common import parse_month
-from ..tools._template_identity import positive_id, valid_code
+from ..tools._template_identity import positive_id, template_pair, template_rows, valid_code
 from ..tools.context import App
 from .activity import completed
 
@@ -64,6 +63,7 @@ def get_planned_workouts(app: App, month: str) -> JsonObject:
     """List reservations for YYYY-MM. Use openWith to read a course, AI plan or custom workout."""
     month, _, _ = parse_month(month)
     planned = []
+    inventory = None
     for day in calendar.checked_month(app.api, month).values():
         for plan in day["trainingPlanList"]:
             if not calendar.reservation_flag(plan.get("isReservation", False)):
@@ -72,15 +72,19 @@ def get_planned_workouts(app: App, month: str) -> JsonObject:
             planned.append(item)
             if calendar.reservation_flag(plan.get("isFinish", False)):
                 continue
-            kind, course, code = plan.get("type"), plan.get("courseId"), plan.get("code")
-            if (type(kind) is int and kind in PLAN_CALENDAR_TYPES and type(course) is int and course > 0
-                    and not calendar._has_calendar_id(plan, "templateId")):
+            kind, code = plan.get("type"), plan.get("code")
+            booking = calendar.booked_course(plan)
+            if booking:
+                course, kind = booking
                 item.update(courseId=course, type=kind, openWith={"tool": "get_planned_session",
                                                                "course_id": course, "type": kind})
             elif (("type" not in plan or (type(kind) is int and kind == 3))
                   and not any(calendar._has_calendar_id(plan, key) for key in ("courseId", "courseReservationId"))
                   and positive_id(plan.get("templateId")) and valid_code(code) and code == code.strip() and code.isprintable()):
-                item["openWith"] = {"tool": "get_workout", "code": code}
+                if inventory is None:
+                    inventory = {template_pair(row) for row in template_rows(app)}
+                if (positive_id(plan["templateId"]), code) in inventory:
+                    item["openWith"] = {"tool": "get_workout", "code": code}
     return {"month": month, "workouts": planned}
 
 

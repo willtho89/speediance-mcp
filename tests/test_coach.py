@@ -120,6 +120,21 @@ class TestCoach(unittest.TestCase):
             fake.routes["GET", MONTH_PATH] = [{"date": DATE, "trainingPlanList": plans}]
             self.assertTrue(action(app, DATE, item["code"])["verified"])
 
+    def test_course_bookings_count_for_day_flag_without_matching_a_template(self):
+        template = {"templateId": 9001, "code": "a" * 24, "isReservation": True}
+        for course in ({"type": 4, "courseId": 2577}, {"type": 1, "courseId": 2577, "templateId": 0},
+                       {"type": 2, "courseId": 2577, "templateId": "0", "code": "official"}):
+            for add in (True, False):
+                with self.subTest(course=course, add=add):
+                    app, fake = setup(self)
+                    plans = [dict(course, isReservation=True)] + ([template] if add else [])
+                    fake.routes["GET", MONTH_PATH] = [{"date": DATE, "isReservationDay": True,
+                                                        "trainingPlanList": plans}]
+                    fake.routes["POST", fx.RESERVE_PATH] = True
+                    action = tools.schedule_workout if add else tools.unschedule_workout
+                    self.assertTrue(action(app, DATE, template["code"])["verified"])
+                    self.assertEqual(len(fake.calls("POST", fx.RESERVE_PATH)), 1)
+
     def test_ambiguous_month_cannot_confirm_removal(self):
         for alias in (DATE, "20260901", "2026-W36-2", "2026-08-31", None):
             with self.subTest(alias=alias):
@@ -188,6 +203,8 @@ class TestCoach(unittest.TestCase):
         code = "a" * 24
         bookings = [{"courseId": 2577, "type": t} for t in (1, 2, 4)]
         bookings.extend([{"templateId": 9001, "type": 3, "code": code},
+                         {"templateId": 43, "type": 3, "code": code},
+                         {"templateId": 9001, "type": 3, "code": "b" * 24},
                          {"courseId": True, "type": 1}, {"courseId": 2577, "type": 4, "templateId": 12},
                          {"courseId": 2577}, {"courseId": 2577, "type": 4, "isFinish": 1}])
         fake.routes["GET", MONTH_PATH] = [{"date": DATE, "trainingPlanList": [
@@ -200,6 +217,7 @@ class TestCoach(unittest.TestCase):
             return result.structured_content or json.loads(result.content[0].text)
         items = call("get_planned_workouts", {"month": DATE[:7]})["workouts"]
         self.assertNotIn("hidden", str(items))
+        self.assertEqual(len(fake.calls("GET", fx.TEMPLATES_PATH)), 1)
         for item, kind in zip(items[:3], (1, 2, 4), strict=True):
             opened = item["openWith"].copy()
             name = opened.pop("tool")

@@ -125,6 +125,15 @@ def completed_session(row: JsonObject, *, from_history: bool = False) -> bool:
     return from_history and not reserved
 
 
+def booked_course(entry: JsonObject) -> tuple[int, int] | None:
+    """Return the course ID and calendar type only for an unambiguous course row."""
+    kind, course = entry.get("type"), entry.get("courseId")
+    if (type(kind) is int and kind in PLAN_CALENDAR_TYPES and type(course) is int and course > 0
+            and not _has_calendar_id(entry, "templateId")):
+        return course, kind
+    return None
+
+
 def _confirmed_booking(app: App, date: str, row: TemplateRow) -> bool:
     """Require the same ID and code after a change, and an explicit, unique calendar day."""
     ident, code = template_pair(row)
@@ -139,18 +148,20 @@ def _confirmed_booking(app: App, date: str, row: TemplateRow) -> bool:
         key, value = positive_id(entry.get("templateId")), entry.get("code")
         reserved = reservation_flag(entry.get("isReservation"))
         any_reserved |= reserved
-        if (entry.get("templateId") is not None and key is None) or (
-                value is not None and (not valid_code(value) or value != value.strip() or not value.isprintable())):
-            raise SpeedianceError("Invalid calendar identity.")
+        if booked_course(entry) is not None:
+            if value in (code, str(ident)):
+                raise SpeedianceError("A course and template share a calendar code.")
+            continue
+        if (key is None or not valid_code(value) or value != value.strip() or not value.isprintable()
+                or str(entry.get("type", 3)) != "3"
+                or any(_has_calendar_id(entry, field) for field in ("courseId", "courseReservationId"))):
+            raise SpeedianceError("Invalid or conflicting calendar identity.")
         if key == ident or value in (code, str(ident)) or (key is not None and str(key) == code):
             if found is not None or (key, value) != (ident, code):
                 raise SpeedianceError("Conflicting calendar identities.")
-            if (reservation_flag(entry.get("isFinish", False)) or str(entry.get("type", 3)) != "3"
-                    or any(_has_calendar_id(entry, field) for field in ("courseId", "courseReservationId"))):
-                raise SpeedianceError("A completed workout or course cannot confirm a template reservation.")
+            if reservation_flag(entry.get("isFinish", False)):
+                raise SpeedianceError("A completed workout cannot confirm a template reservation.")
             found = reserved
-        elif not valid_code(value) and (reserved or key is None):
-            raise SpeedianceError("Incomplete calendar identity.")
     if "isReservationDay" in day and reservation_flag(day["isReservationDay"]) != any_reserved:
         raise SpeedianceError("The calendar day and its reservations disagree.")
     return found is True
