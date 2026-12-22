@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from zoneinfo import ZoneInfo
 
 from ..models import JsonObject
@@ -26,7 +26,7 @@ def check_connection(app: App) -> JsonObject:
 def get_calendar(app: App, month: str) -> JsonObject:
     """List completed sessions and IDs for YYYY-MM. For reservations use get_planned_workouts."""
     month, first, last = parse_month(month)
-    zone = ZoneInfo(app.coach_timezone)
+    zone = UTC if app.coach_timezone == "UTC" else ZoneInfo(app.coach_timezone)
     confirmed, _ = completed(app.api, date.fromisoformat(first), date.fromisoformat(last), zone, datetime.now(zone))
     days: dict[str, list[JsonObject]] = {}
     for day, row in confirmed.values():

@@ -148,14 +148,15 @@ class TestCoach(unittest.TestCase):
 
     def test_http_calendar_excludes_future_completions_and_uses_local_month(self):
         app, fake = setup(self)
-        app.coach_timezone = "Europe/Berlin"
         fake.routes["GET", MONTH_PATH] = []
         fake.routes["GET", fx.HISTORY_PATH] = fx.history_route([
-            dict(fx.HISTORY[0], startTime="2026-08-31T22:15Z", endTime="2026-08-31T22:50Z"),
+            dict(fx.HISTORY[0], startTime="2026-08-31T22:15-04:00", endTime="2026-08-31T22:50-04:00"),
             dict(fx.HISTORY[1], startTime="2026-09-02T18:00", endTime="2026-09-02T19:00"),
         ])
-        with patch("speediance_mcp.coach.tools.datetime") as clock:
-            clock.now.return_value = datetime.fromisoformat("2026-09-01T12:00+02:00")
+        with patch("speediance_mcp.coach.tools.datetime") as clock, patch(
+            "speediance_mcp.coach.tools.ZoneInfo", side_effect=AssertionError("UTC needs no IANA database")
+        ):
+            clock.now.return_value = datetime.fromisoformat("2026-09-01T12:00Z")
             self.assertFalse(tools.get_calendar(app, "2026-08")["days"])
             day, = tools.get_calendar(app, "2026-09")["days"]
             self.assertEqual(day["date"], "2026-09-01")
@@ -413,6 +414,25 @@ class TestJobs(unittest.TestCase):
         fake.routes["POST", fx.SAVE_TEMPLATE_PATH] = save
         followup.run(app, noon(today), settings, {}, lambda _: None)
         self.assertEqual([r.url.path for r in fake.requests if r.method == "POST"], [fx.SAVE_TEMPLATE_PATH])
+
+    def test_partial_session_evidence_must_form_one_consistent_interval(self):
+        from speediance_mcp.coach import jobs
+
+        for end, expected in (("10:00", "unknown"), ("11:00", "unknown"), ("11:30", "yes")):
+            with self.subTest(end=end):
+                app, fake = setup(self)
+                settings = self.settings(app.home)
+                app.coach_timezone = settings.timezone = "Europe/Berlin"
+                raw = {"trainingId": "5000", "isFinish": 1, "endTime": f"{DATE}T{end}"}
+                fake.routes["GET", MONTH_PATH] = [{"date": DATE, "trainingPlanList": [raw]}]
+                fake.routes["GET", fx.HISTORY_PATH] = [dict(fx.HISTORY[0], startTime=f"{DATE}T11:00")]
+                with patch("speediance_mcp.coach.jobs.datetime") as clock, patch(
+                    "speediance_mcp.coach.tools.datetime", clock
+                ):
+                    clock.now.return_value = datetime.fromisoformat(f"{DATE}T12:00+02:00")
+                    self.assertEqual(jobs.run(app, settings, "status", DATE), expected)
+                    self.assertEqual(bool(tools.get_calendar(app, DATE[:7])["days"]), expected == "yes")
+                self.assert_no_posts(fake)
 
     def test_conflicting_calendar_times_cannot_confirm_the_same_session(self):
         from speediance_mcp.coach import jobs

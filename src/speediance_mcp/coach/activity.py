@@ -2,8 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from datetime import UTC, date, datetime, timedelta
-from zoneinfo import ZoneInfo
+from datetime import UTC, date, datetime, timedelta, tzinfo
 
 from ..models import JsonObject
 from ..speediance.api import SpeedianceAPI
@@ -13,7 +12,7 @@ from ..tools._template_identity import positive_id
 DAY = timedelta(days=1)
 
 
-def _local_time(stamp: datetime, zone: ZoneInfo) -> datetime:
+def _local_time(stamp: datetime, zone: tzinfo) -> datetime:
     if stamp.tzinfo is not None:
         return stamp.astimezone(zone)
     local = stamp.replace(tzinfo=zone)
@@ -29,7 +28,7 @@ def _timestamp(value: object) -> datetime:
     return datetime.fromisoformat(value)
 
 
-def session_times(row: JsonObject, zone: ZoneInfo, now: datetime) -> tuple[datetime | None, datetime | None]:
+def session_times(row: JsonObject, zone: tzinfo, now: datetime) -> tuple[datetime | None, datetime | None]:
     """Validate all supplied times. Calendar entries can have a finish flag alone."""
     start = _timestamp(row["startTime"]) if "startTime" in row else None
     end = _timestamp(row["endTime"]) if "endTime" in row else None
@@ -49,7 +48,7 @@ def session_times(row: JsonObject, zone: ZoneInfo, now: datetime) -> tuple[datet
     return start, end
 
 
-def history(api: SpeedianceAPI, first: date, last: date, zone: ZoneInfo) -> Iterator[tuple[datetime, JsonObject]]:
+def history(api: SpeedianceAPI, first: date, last: date, zone: tzinfo) -> Iterator[tuple[datetime, JsonObject]]:
     # A timestamp with an offset can fall on a different local date than the feed's date filter.
     for row in api.history(str(first - DAY), str(last + DAY), require_list=True):
         if "belongUserHealth" in row and calendar.reservation_flag(row["belongUserHealth"]):
@@ -62,7 +61,7 @@ def history(api: SpeedianceAPI, first: date, last: date, zone: ZoneInfo) -> Iter
 
 
 def completed(
-    api: SpeedianceAPI, first: date, last: date, zone: ZoneInfo, now: datetime,
+    api: SpeedianceAPI, first: date, last: date, zone: tzinfo, now: datetime,
 ) -> tuple[dict[int, tuple[date, JsonObject]], bool]:
     """Merge a day or month by training ID. A conflict excludes only that ID."""
     sessions: dict[int, tuple[date, JsonObject]] = {}
@@ -90,6 +89,9 @@ def completed(
                         or (end and other_end and end.isoformat() != other_end.isoformat())
                         or any(k in row and k in other and str(row[k]) != str(other[k]) for k in ("title", "trainingTime"))):
                     raise ValueError
+                # A start and end from different feeds must also form one valid interval.
+                row = {**other, **row}
+                session_times(row, zone, now)
             sessions[ident] = day, row
         except (ValueError, OverflowError):
             rejected.add(ident)
