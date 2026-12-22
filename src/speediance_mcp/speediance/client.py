@@ -10,8 +10,11 @@ import os
 import re
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta
+from typing import Literal, NamedTuple
 
 import httpx2
 from httpx2 import BaseTransport
@@ -109,6 +112,84 @@ def _tz_headers() -> dict[str, str]:
     return {"Timezone": tz_name, "Utc_offset": f"{sign}{minutes // 60:02d}{minutes % 60:02d}"}
 
 
+class SnapshotTooLarge(SpeedianceError):
+    """The first page is full and the service reports more rows."""
+
+    def __init__(self, total: int) -> None:
+        super().__init__("The requested page did not contain the whole list.")
+        self.total = total
+
+
+class TemplateScope(NamedTuple):
+    user_id: str
+    region: str
+    device_type: int
+    unit: str
+
+
+def _account_scope(creds: Credentials | None) -> TemplateScope | None:
+    return TemplateScope(creds.user_id, creds.region, creds.device_type, creds.unit) if creds else None
+
+
+def _is_partial_response(resp: httpx2.Response) -> bool:
+    return resp.status_code == 206 or "Content-Range" in resp.headers or any(
+        {"next", "prev", "previous"}.intersection(link.get("rel", "").lower().split())
+        for link in resp.links.values()
+    )
+
+
+def _has_partial_marker(metadata: Mapping[str, object]) -> bool:
+    return any(
+        metadata.get(key) for key in ("partial", "isPartial", "hasMore", "hasNext", "nextPage", "nextCursor")
+    )
+
+
+def _check_complete_snapshot(
+    resp: httpx2.Response, *objects: object, label: str, list_count: int | None = None,
+) -> None:
+    partial = f"Speediance returned a partial {label}."
+    wrong_length = "Speediance list length disagrees with the reported total."
+    if _is_partial_response(resp):
+        raise SpeedianceError(partial)
+    size = resp.request.url.params.get("pageSize")
+    full_page = list_count is not None and size is not None and size.isdecimal() and list_count >= int(size)
+    counted = "X-Total-Count" in resp.headers
+    if counted and list_count is not None and resp.headers["X-Total-Count"] != str(list_count):
+        raise SpeedianceError(wrong_length)
+
+    # Only an empty list may explicitly report zero pages. A later page is
+    # incomplete even if it's the last one; no metadata source can override another.
+    allowed_pages = ("0", "1") if list_count == 0 else ("1",)
+    total_pages = None
+    for obj in objects:
+        if not isinstance(obj, dict):
+            continue
+        for metadata in (obj, obj.get("pagination")):
+            if not isinstance(metadata, dict):
+                continue
+            if (_has_partial_marker(metadata) or metadata.get("complete") is False
+                    or metadata.get("isComplete") is False or str(metadata.get("pageNo", 1)) != "1"):
+                raise SpeedianceError(partial)
+            if "totalPages" in metadata:
+                pages = str(metadata["totalPages"])
+                if pages not in allowed_pages:
+                    raise SpeedianceError(partial)
+                if total_pages is not None and pages != total_pages:
+                    raise SpeedianceError(f"Speediance returned conflicting {label} page counts.")
+                total_pages = pages
+            if list_count is not None:
+                for key in ("total", "totalCount"):
+                    if key in metadata:
+                        counted = True
+                        total = metadata[key]
+                        if full_page and type(total) is int and total > list_count:
+                            raise SnapshotTooLarge(total)
+                        if not ((type(total) is int and total == list_count) or total == str(list_count)):
+                            raise SpeedianceError(wrong_length)
+    if full_page and not counted and total_pages is None:
+        raise SpeedianceError(f"Speediance returned a full {label} page without a total.")
+
+
 class SpeedianceClient:
     def __init__(
         self,
@@ -137,6 +218,33 @@ class SpeedianceClient:
         self._auth_lock = threading.Lock()
         self._on_credentials = on_credentials
         self._reload_credentials = reload_credentials
+        self._pinned_scope: ContextVar[TemplateScope | None] = ContextVar("template_account_scope", default=None)
+
+    @contextmanager
+    def pin_template_scope(self) -> Iterator[None]:
+        """Keep all requests in an operation on the same account, device and unit, even on token refresh."""
+        scope = self._pinned_scope.get() or _account_scope(self.creds)
+        if scope is None:
+            raise AuthExpired("Not logged in to Speediance.")
+        token = self._pinned_scope.set(scope)
+        try:
+            self._check_scope(self.creds)
+            yield
+        finally:
+            self._pinned_scope.reset(token)
+
+    def _check_scope(self, creds: Credentials | None) -> None:
+        scope = self._pinned_scope.get()
+        if scope is None:
+            return
+        disk = self._reload_credentials() if self._reload_credentials else creds
+        if self.region != scope.region or _account_scope(creds) != scope or _account_scope(disk) != scope:
+            raise SpeedianceError("Speediance account, region, device or unit changed during the template operation.")
+
+    @property
+    def template_settings(self) -> tuple[int, str]:
+        scope = self._pinned_scope.get() or _account_scope(self.creds)
+        return (scope.device_type, scope.unit) if scope else (1, "kg")
 
     @property
     def language(self) -> str:
@@ -152,7 +260,8 @@ class SpeedianceClient:
                     now = self._clock()
             self._last = now
 
-    def _headers(self, auth: bool, login_as: str | None = None, language: str | None = None) -> dict[str, str]:
+    def _headers(self, creds: Credentials | None, login_as: str | None = None,
+                 language: str | None = None) -> dict[str, str]:
         app_type, version_code = CLIENT_TYPES[login_as] if login_as else ("SOFTWARE", VERSION_CODE)
         headers = {
             "Timestamp": str(int(time.time() * 1000)),
@@ -161,12 +270,13 @@ class SpeedianceClient:
             "Content-Type": "application/json",
             "User-Agent": USER_AGENT,
             "App_type": app_type,
-            "Accept-Language": resolve_language(language) if language is not None else self.language,
+            "Accept-Language": resolve_language(language) if language is not None else resolve_language(
+                creds.language if creds else self.language),
             **_tz_headers(),
         }
-        if auth and self.creds:
-            headers["App_user_id"] = self.creds.user_id
-            headers["Token"] = self.creds.token
+        if creds:
+            headers["App_user_id"] = creds.user_id
+            headers["Token"] = creds.token
         return headers
 
     def request(
@@ -181,16 +291,24 @@ class SpeedianceClient:
         _login_as: str | None = None,
         language: str | None = None,
         allow_password_relogin: bool = True,
+        response_check: Literal["list", "detail", "write"] | None = None,
     ) -> object:
         if auth and not self.creds:
             raise AuthExpired("Not logged in to Speediance.")
         self._throttle()
-        sent_token = self.creds.token if auth and self.creds else None
+        creds = self.creds if auth else None
+        if auth:
+            self._check_scope(creds)
+        if auth and not creds:
+            raise AuthExpired("Not logged in to Speediance.")
+        sent_token = creds.token if creds else None
         try:
             resp = self._http.request(method, path, params=params, json=json,
-                                      headers=self._headers(auth, _login_as, language))
+                                      headers=self._headers(creds, _login_as, language))
         except httpx2.TransportError as exc:
             raise SpeedianceError(f"Could not reach Speediance: {exc}") from exc
+        if auth:
+            self._check_scope(self.creds)
         if resp.status_code == 404:
             raise NotFound(f"Speediance has no route {method} {path}")
         if resp.status_code >= 500:
@@ -202,24 +320,40 @@ class SpeedianceClient:
         is_dict = isinstance(body, dict)
         code = body.get("code") if is_dict else None
         message = (body.get("message") or body.get("msg") or "") if is_dict else ""
-        if resp.status_code == 401 or code in AUTH_CODES:
-            if auth and _retry and self._relogin(sent_token, allow_password=allow_password_relogin):
+        if response_check and is_dict and "code" in body and type(code) is not int:
+            raise SpeedianceError("Speediance returned an invalid response code.")
+        expired = resp.status_code == 401 or code in AUTH_CODES
+        displaced = code == DISPLACED_CODE and auth and not expired
+        if expired or displaced:
+            client_type = creds.client_type if creds else DEFAULT_CLIENT_TYPE
+            allow_password = allow_password_relogin and (not displaced or client_type in RELOGIN_ON_DISPLACEMENT)
+            # A new token cannot tell us whether the server already applied the write.
+            if (auth and _retry and response_check != "write"
+                    and self._relogin(sent_token, allow_password=allow_password)):
                 return self.request(method, path, params=params, json=json, auth=auth, _retry=False,
-                                    allow_password_relogin=allow_password_relogin, language=language)
+                                    allow_password_relogin=allow_password_relogin, language=language,
+                                    response_check=response_check)
+            if displaced:
+                raise AuthExpired(f"Speediance was signed in elsewhere with the same client type ({client_type}), "
+                                  "which ended this session.")
             raise AuthExpired(message or "Speediance login expired.")
-        if code == DISPLACED_CODE and auth:
-            client_type = self.creds.client_type if self.creds else DEFAULT_CLIENT_TYPE
-            if (_retry and self._relogin(sent_token, allow_password=allow_password_relogin
-                                         and client_type in RELOGIN_ON_DISPLACEMENT)):
-                return self.request(method, path, params=params, json=json, auth=auth, _retry=False,
-                                    allow_password_relogin=allow_password_relogin, language=language)
-            raise AuthExpired(f"Speediance was signed in elsewhere with the same client type ({client_type}), "
-                              "which ended this session.")
         if code not in (None, 0):
             if "do not have access" in message.lower():
                 raise WrongNamespace(message)
             raise Rejected(code, message, status_code=resp.status_code)
-        return body.get("data") if is_dict else body
+        if response_check:
+            if not resp.is_success:
+                raise SpeedianceError(f"Speediance returned HTTP {resp.status_code}.")
+            if is_dict and body.get("success", True) is not True:
+                raise SpeedianceError("Speediance did not report success.")
+        if response_check == "write" and not (body is True or (is_dict and type(code) is int and code == 0)):
+            raise SpeedianceError("Speediance returned no valid acknowledgement for the template change.")
+        data = body.get("data") if is_dict else body
+        if response_check == "list":
+            _check_complete_snapshot(resp, body, label="list", list_count=len(data) if isinstance(data, list) else None)
+        if response_check == "detail":
+            _check_complete_snapshot(resp, body, data, label="template detail")
+        return data
 
     def get(self, path: str, params: Query | None = None, *, language: str | None = None) -> object:
         return self.request("GET", path, params=params, language=language)
@@ -238,6 +372,7 @@ class SpeedianceClient:
         device's slot (code 90 on the phone's or the machine's client type) — `allow_password=False`
         skips it there."""
         with self._auth_lock:
+            self._check_scope(self.creds)
             if self.creds and self.creds.token != stale_token:
                 return True  # another thread already refreshed the token
             if self._reload_credentials:
@@ -248,9 +383,10 @@ class SpeedianceClient:
                     # that with the password this process still holds in memory.
                     return False
                 if disk.token and disk.token != stale_token:
+                    self._check_scope(disk)
                     self.creds = disk
                     return True
-            if not allow_password:
+            if not allow_password or self._pinned_scope.get() is not None:
                 return False
             if not (self.creds and self.creds.password):
                 return False

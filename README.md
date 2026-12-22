@@ -465,6 +465,17 @@ below 10 kg and whole kg through 100 kg. An update preserves untouched prescript
 variant and completion method. If verification fails, inspect the stored result before trying again;
 the server does not automatically retry a write with different loads.
 
+**Choosing a custom workout**
+
+A workout's `code` can equal another workout's numeric `id`. When both match, the server refuses
+the request for either `"42"` or `42`. Refresh `list_my_workouts` and choose a unique code or ID.
+Use the Speediance app if neither is unambiguous.
+
+The server checks the template list or calendar after a change. It never automatically resends a
+custom workout write. If the result is uncertain, check the app before retrying. When a create
+response omits the identity, `verified` means a single new template matched the requested
+prescription. The API cannot rule out a concurrent edit or prove who created that template.
+
 **Official course catalog:** `browse_programs(program_id=…)` returns `schedule` (weeks, days and courses).
 Each course has a stable `courseCode` and, when valid, a numeric `courseId` for the current version. Pass that
 number to `get_planned_session(course_id=…)`; no booking, calendar lookup or training history is needed.

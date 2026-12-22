@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Custom workouts reject ambiguous codes and IDs, check the account and device throughout each
+  change and verify results against the template list or calendar. Writes are never replayed
+  automatically after an authentication error.
 - Added `get_rep_analysis`, `get_velocity_loss` and `get_strength_balance` for per-cable measurements
   and comparisons across sets and sessions.
 - Added opt-in `get_training_load_trend` and `get_strength_assessment` reports with daily load

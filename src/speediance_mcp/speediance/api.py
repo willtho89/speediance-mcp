@@ -16,6 +16,7 @@ from .client import (
     NotFound,
     Query,
     Rejected,
+    SnapshotTooLarge,
     SpeedianceClient,
     SpeedianceError,
     WrongNamespace,
@@ -29,6 +30,7 @@ HISTORY_TTL = 600.0
 LIBRARY_TTL = 24 * 3600.0
 LIBRARY_BATCH = 50
 STATS_PAGE = 50
+TEMPLATE_PAGE = 100
 PROGRAM_PAGE = 200
 COURSE_PAGE = 100
 CATALOG_MAX_PAGES = 100
@@ -90,11 +92,11 @@ class SpeedianceAPI:
 
     @property
     def unit(self) -> str:
-        return self.client.creds.unit if self.client.creds else "kg"
+        return self.client.template_settings[1]
 
     @property
     def device_type(self) -> int:
-        return self.client.creds.device_type if self.client.creds else 1
+        return self.client.template_settings[0]
 
     def today(self) -> dt.date:
         return self._today()
@@ -175,8 +177,9 @@ class SpeedianceAPI:
         return _object(data)
 
     def calendar(self, month: str, *, require_list: bool = False) -> list[JsonObject]:
-        data = self.client.get("/api/app/v5/trainingCalendar/monthNew",
-                               params={"date": month, "selectedDeviceType": self.device_type})
+        data = self.client.request("GET", "/api/app/v5/trainingCalendar/monthNew",
+                                   params={"date": month, "selectedDeviceType": self.device_type},
+                                   response_check="list" if require_list else None)
         if require_list and (not isinstance(data, list) or not all(isinstance(day, dict) for day in data)):
             raise SpeedianceError("Speediance returned an invalid calendar.")
         return _rows(data)
@@ -247,8 +250,20 @@ class SpeedianceAPI:
 
     # --- templates and calendar ----------------------------------------------
     def templates(self, *, require_list: bool = False) -> list[JsonObject]:
-        data = self.client.get("/api/app/v4/customTrainingTemplate/appPage",
-                               params={"pageNo": 1, "pageSize": -1, "deviceTypes": self.device_type})
+        # The unpaged endpoint reports total=0 even with rows. Request a counted page
+        # whenever a selection or readback depends on having the whole inventory.
+        def page(size: int) -> object:
+            return self.client.request("GET", "/api/app/v4/customTrainingTemplate/appPage",
+                                       params={"pageNo": 1, "pageSize": size, "deviceTypes": self.device_type},
+                                       response_check="list" if require_list else None)
+
+        try:
+            data = page(TEMPLATE_PAGE if require_list else -1)
+        except SnapshotTooLarge as exc:
+            # Never combine pages across concurrent edits. Allow one larger read from the start.
+            data = page(exc.total)
+            if not isinstance(data, list) or len(data) != exc.total:
+                raise InvalidTemplateList("Speediance returned an incomplete workout template list.") from exc
         if data is None and not require_list:
             return []
         if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
@@ -256,18 +271,27 @@ class SpeedianceAPI:
         return data
 
     def template(self, code: str) -> JsonObject | None:
-        data = self.client.get("/api/app/v3/customTrainingTemplate/detailByCode", params={"code": code})
+        data = self.client.request("GET", "/api/app/v3/customTrainingTemplate/detailByCode",
+                                   params={"code": code}, response_check="detail")
         return data if isinstance(data, dict) else None
+
+    def _template_write(
+        self, method: str, path: str, *, params: Query | None = None, json: object = None,
+    ) -> object:
+        data = self.client.request(method, path, params=params, json=json, response_check="write")
+        if (data is not None and not data) or (isinstance(data, dict) and data.get("success", True) is not True):
+            raise SpeedianceError("Speediance did not accept the template change.")
+        return data
 
     def save_template(self, body: JsonObject) -> object:
         """Save a build_template body, which is in the display unit; wire_body converts it."""
-        return self.client.post("/api/app/v2/customTrainingTemplate", wire_body(body, self.unit))
+        return self._template_write("POST", "/api/app/v2/customTrainingTemplate", json=wire_body(body, self.unit))
 
     def delete_template(self, template_id: int | str) -> None:
-        self.client.delete("/api/app/customTrainingTemplate", params={"ids": int(template_id)})
+        self._template_write("DELETE", "/api/app/customTrainingTemplate", params={"ids": int(template_id)})
 
     def reserve(self, date: str, code: str, status: int) -> object:
-        return self.client.post("/api/app/templateReservation", {
+        return self._template_write("POST", "/api/app/templateReservation", json={
             "status": int(status), "deviceType": self.device_type, "thatDay": date, "templateCode": code})
 
     def reserve_course(self, date: str, code: str, status: int) -> object:

@@ -7,8 +7,8 @@ from pydantic import Field
 
 from ..library import accessory_names, exercise_group_id, summarize_exercise, variant_id
 from ..models import JsonObject, LibraryExercise
-from ..speediance.api import PLAN_CALENDAR_TYPES, InvalidCoursePlan, InvalidTemplateList, PlanNotFound
-from ..speediance.client import Rejected, SpeedianceError
+from ..speediance.api import PLAN_CALENDAR_TYPES, InvalidCoursePlan, PlanNotFound
+from ..speediance.client import AuthExpired, Rejected, SpeedianceError
 from ..speediance.course import course_actions, group_id, read_course
 from ..speediance.writes import (
     WorkoutMovement,
@@ -26,18 +26,24 @@ from ..speediance.writes import (
     verify,
 )
 from ._common import require_group_id, resolve_group
+from ._template_identity import (
+    CHECK_BEFORE_RETRY,
+    REFRESH_TEMPLATES,
+    TemplateHandle,
+    TemplateRow,
+    identity_is_unique,
+    matching_device,
+    pin_template_scope,
+    positive_id,
+    select_template,
+    template_pair,
+    template_rows,
+    template_write_error,
+    valid_code,
+)
 from .context import App
 
 MAX_NAME = 60
-
-
-def _row_by_code(app: App, handle: str | int) -> JsonObject:
-    """A template by its `code` (preferred — it survives edits) or its current numeric id."""
-    key = str(handle if handle is not None else "").strip()
-    for row in app.api.templates():
-        if row.get("code") == key or str(row.get("id")) == key:
-            return row
-    raise ToolError(f"No workout template {key!r}. Call list_my_workouts for current codes.")
 
 
 def _by_variant(app: App) -> dict[int, JsonObject]:
@@ -67,10 +73,11 @@ def get_workout(app: App, code: str) -> JsonObject:
     Weights are in displayUnit. Customize (-1) uses direct weights; positive presets may resolve
     their own loads; a supported RM prescription has per-set rm and the exercise's rm_preset.
     Chain and eccentric overload amounts are not available in the template."""
-    row = _row_by_code(app, code)
+    row = select_template(app, code)
     detail = app.api.template(row["code"])
-    if not detail:
-        raise ToolError(f"Speediance returned no detail for template {code!r}.")
+    problems = _detail_identity_problems(detail, row, app.api.device_type)
+    if problems or detail is None:
+        raise ToolError(" ".join(problems))
     workout = read_template(detail)
     variants = _by_variant(app)
     for exercise in workout["exercises"]:
@@ -278,31 +285,55 @@ def _fact_guard(app: App) -> JsonObject:
     return out
 
 
-def _verified(app: App, body: JsonObject, row: JsonObject) -> JsonObject:
-    stored = app.api.template(row["code"])
-    mismatches = []
-    if isinstance(stored, dict):
-        compared = False
-        for field in ("code", "id"):
-            if stored.get(field) not in (None, "") and row.get(field) not in (None, ""):
-                compared = True
-                if str(stored[field]) != str(row[field]):
-                    mismatches.append(f"Saved detail has a different template {field} than the listed row.")
-        if not compared:
-            mismatches.append("Saved detail has no comparable template id or code.")
-    else:
-        mismatches.append("Speediance returned no usable template detail after saving.")
+def _detail_identity_problems(detail: object, row: TemplateRow, device_type: int) -> list[str]:
+    if not isinstance(detail, dict) or not detail:
+        return ["Speediance returned no detail for the listed template."]
+    if "id" not in detail and "code" not in detail:
+        return ["Template detail has no comparable id or code."]
+    expected_id, expected_code = template_pair(row)
+    problems = []
+    if "id" in detail and positive_id(detail["id"]) != expected_id:
+        problems.append("Template detail has an invalid or conflicting id.")
+    if "code" in detail and (not valid_code(detail["code"]) or detail["code"] != expected_code):
+        problems.append("Template detail has an invalid or conflicting code.")
+    if not matching_device(detail, device_type):
+        problems.append("Template detail has an invalid or conflicting device type.")
+    return problems
+
+
+def _template_result(body: JsonObject, row: TemplateRow) -> JsonObject:
+    return {"id": row["id"], "code": row["code"], "name": row.get("name"),
+            "exercises": len(body["actionLibraryList"])}
+
+
+def _receipt_matches(receipt: object, row: TemplateRow, device_type: int, *, previous_id: int | None = None) -> bool:
+    if not isinstance(receipt, dict):
+        return True  # Non-identifying acknowledgement; verification still requires readback.
+    template_id, code = template_pair(row)
+    allowed_ids = {template_id} if previous_id is None else {template_id, previous_id}
+    return (matching_device(receipt, device_type)
+            and ("id" not in receipt or positive_id(receipt["id"]) in allowed_ids)
+            and ("code" not in receipt or receipt["code"] == code))
+
+
+def _verified(app: App, body: JsonObject, row: TemplateRow) -> JsonObject:
+    try:
+        stored = app.api.template(row["code"])
+        mismatches = _detail_identity_problems(stored, row, app.api.device_type)
+    except SpeedianceError:
+        stored = None
+        mismatches = ["Could not read the template detail after saving."]
     identities_match = not mismatches
     if identities_match:
         try:
             mismatches.extend(verify(body, stored))
         except (AttributeError, TypeError, ValueError):
             mismatches.append("Speediance returned a malformed template prescription after saving.")
-    out = {"id": row.get("id"), "code": row.get("code"), "name": row.get("name"),
-           "verified": not mismatches, "exercises": len(body["actionLibraryList"])}
+    out = {**_template_result(body, row), "verified": not mismatches}
     if mismatches:
         out["mismatches"] = mismatches
-        out["warning"] = "The saved template doesn't match what was sent — check it in the Speediance app before training."
+        out["warning"] = ("The saved template could not be verified — check it in the Speediance app "
+                          "before retrying or training.")
         try:
             rounding = rounded_loads(body, stored, unit=app.api.unit) if identities_match else []
         except (AttributeError, TypeError, ValueError, OverflowError):
@@ -319,22 +350,7 @@ def _clean_name(name: object) -> str:
     return name
 
 
-def _template_inventory(app: App) -> dict[str, JsonObject]:
-    """Snapshot both kinds of identity; an existing code can be issued a new numeric ID."""
-    by_id: dict[str, JsonObject] = {}
-    codes: set[str] = set()
-    for row in app.api.templates(require_list=True):
-        raw_id, code = row.get("id"), row.get("code")
-        key = str(raw_id).lstrip("0") if isinstance(raw_id, (int, str)) else ""
-        if (not key.isascii() or not key.isdecimal() or key in by_id
-                or not isinstance(code, str) or not code.strip() or code in codes
-                or not isinstance(row.get("name"), str)):
-            raise InvalidTemplateList("Speediance returned an invalid workout template list.")
-        by_id[key] = row
-        codes.add(code)
-    return by_id
-
-
+@pin_template_scope
 def create_workout(app: App, name: str, exercises: list[JsonObject]) -> JsonObject:
     """Create a custom workout template. `exercises` is an ordered list of
     {"name": "..." or "group_id": N, "sets": [...], "rest_seconds": 60}. Sets by movement kind:
@@ -356,32 +372,35 @@ def create_workout(app: App, name: str, exercises: list[JsonObject]) -> JsonObje
     name = _clean_name(name)
     specs = _resolve_specs(app, exercises)
     avoided = _avoided_flags(app, specs)
-    try:
-        before = _template_inventory(app)
-    except InvalidTemplateList as exc:
-        raise ToolError(str(exc)) from exc
-    before_codes = {r["code"] for r in before.values()}
     body = build_template(name, specs, unit=app.api.unit, device_type=app.api.device_type)
+    baseline = template_rows(app, for_creation=True)
+    before_ids, before_codes = {int(r["id"]) for r in baseline}, {r["code"] for r in baseline}
     try:
-        app.api.save_template(body)
+        receipt = app.api.save_template(body)
     except Rejected as exc:
         raise ToolError(f"Speediance rejected the workout: {exc.api_message or f'code {exc.code}'}. "
                         "If your account is at its custom-workout limit, update or delete an existing template "
-                        "(ask the user before deleting).") from None
-    unconfirmed = ("Speediance accepted the workout but the new template could not be identified — "
-                   "check list_my_workouts before retrying, to avoid a duplicate.")
-    try:
-        after = _template_inventory(app)
+                        f"(ask the user before deleting). {CHECK_BEFORE_RETRY}") from None
     except SpeedianceError as exc:
+        raise template_write_error(app, exc) from exc
+    unconfirmed = ("Could not identify one new workout template after saving. "
+                   "Please check list_my_workouts before retrying, to avoid a duplicate.")
+    try:
+        rows_after = template_rows(app, for_creation=True)
+    except (SpeedianceError, ToolError) as exc:
         raise ToolError(unconfirmed) from exc
-    created = [r for key, r in after.items() if key not in before and r["code"] not in before_codes and r["name"] == name]
-    if len(created) != 1:
+    # An edit can change an id while keeping its code, so both identities must be new.
+    created = [r for r in rows_after if r["code"] not in before_codes and r.get("name") == name]
+    if len(created) != 1 or int(created[0]["id"]) in before_ids:
         raise ToolError(unconfirmed)
+    if not _receipt_matches(receipt, created[0], app.api.device_type):
+        raise ToolError(f"The save receipt does not match the new workout template. {CHECK_BEFORE_RETRY}")
     return {**_verified(app, body, created[0]), **avoided, **_fact_guard(app)}
 
 
+@pin_template_scope
 def update_workout(
-    app: App, template_id: str | int, name: str | None = None, exercises: list[JsonObject] | None = None
+    app: App, template_id: TemplateHandle, name: str | None = None, exercises: list[JsonObject] | None = None,
 ) -> JsonObject:
     """Edit a template in place (an edit never uses a new slot). `template_id` is its `code` (preferred)
     or numeric id. Omitted fields keep their current value; `exercises`, when given, replaces the whole
@@ -390,13 +409,16 @@ def update_workout(
     discard its prior counterweights (reported in counterweightDropped). Verified by read-back.
     The reply carries the user's hardConstraints and legacyUnreviewed facts when there are any.
     Re-check these against the workout before telling the user it's done."""
-    row = _row_by_code(app, template_id)
-    detail = app.api.template(row["code"])
-    if not isinstance(detail, dict) or not detail:
-        raise ToolError(f"Speediance returned no detail for template {template_id!r}.")
-    if ((detail.get("id") is not None and str(detail["id"]) != str(row["id"]))
-            or (detail.get("code") is not None and detail["code"] != row["code"])):
-        raise ToolError("The template changed while it was being read. Fetch it again before updating.")
+    row = select_template(app, template_id)
+    try:
+        detail = app.api.template(row["code"])
+    except AuthExpired:
+        raise
+    except SpeedianceError as exc:
+        raise ToolError(f"Could not read the workout template detail. {REFRESH_TEMPLATES}") from exc
+    problems = _detail_identity_problems(detail, row, app.api.device_type)
+    if problems or detail is None:
+        raise ToolError(f"{' '.join(problems)} {REFRESH_TEMPLATES}")
     try:
         unused = stored_actions(detail)
     except ValueError as exc:
@@ -408,37 +430,51 @@ def update_workout(
     # Only a newly-supplied name is cleaned/validated; an unchanged existing name (possibly
     # longer than MAX_NAME, e.g. from the app) must not block an exercises-only update.
     new_name = _clean_name(name) if name is not None else str(row.get("name") or "")
-    # An in-place edit keeps the code but re-inserts the row under a NEW numeric id (verified live
-    # 2026-09-27), so a duplicate shows up as a new CODE, not a new id.
-    before_codes = {r.get("code") for r in app.api.templates()}
     body = build_template(new_name, specs, unit=app.api.unit, device_type=app.api.device_type, template_id=row["id"])
-    for field in ("deviceType", "bgColor"):
-        if detail.get(field) is not None:
-            body[field] = _as_int(detail[field], field, 0)
+    if detail.get("bgColor") is not None:
+        body["bgColor"] = _as_int(detail["bgColor"], "bgColor", 0)
     if (exercises is None or not unused and all("storedAction" in s for s in specs)) and detail.get("totalCapacity") is not None:
         total = stored_number(detail["totalCapacity"])
         if total is None:
             raise ToolError("Can't safely update: stored totalCapacity is invalid.")
         body["totalCapacity"] = total
-    app.api.save_template(body)
-    rows_after = app.api.templates()
-    matching = next((r for r in rows_after if r.get("code") == row["code"]), None)
-    new_rows = [r for r in rows_after if r.get("code") not in before_codes]
 
+    latest = template_rows(app)
+    if template_pair(select_template(app, template_id, rows=latest)) != template_pair(row):
+        raise ToolError(f"The template changed while it was being read. {REFRESH_TEMPLATES}")
+    before_codes = {r["code"] for r in latest}
+    try:
+        receipt = app.api.save_template(body)
+    except SpeedianceError as exc:
+        raise template_write_error(app, exc) from exc
+
+    # Edits may reissue the numeric id under the same stable code. Do not query
+    # detail if there is no uniquely identified row in the new list.
     problems = []
-    if matching is None:
-        problems.append(f"template {row['code']!r} is no longer listed after the update — it may have "
-                        "been replaced.")
-    elif matching.get("name") != new_name:
-        problems.append(f"name sent {new_name!r} but Speediance shows {matching.get('name')!r}.")
-    if new_rows:
-        problems.append("Speediance created a new template instead of editing this one (new code "
-                        f"{new_rows[0].get('code')}) — check list_my_workouts for a duplicate.")
+    matching = None
+    try:
+        rows_after = template_rows(app)
+    except (SpeedianceError, ToolError):
+        problems.append("Could not read a valid template list after the update.")
+    else:
+        # This is an exact stable code from the pinned pair, not a caller's overloaded handle.
+        matches = [r for r in rows_after if r["code"] == row["code"]]
+        if not matches:
+            problems.append(f"Template {row['code']!r} is no longer listed after the update.")
+        elif len(matches) != 1 or not identity_is_unique(matches[0], rows_after):
+            problems.append(f"Template {row['code']!r} is ambiguous after the update.")
+        else:
+            matching = matches[0]
+            if matching.get("name") != new_name:
+                problems.append(f"name sent {new_name!r} but Speediance shows {matching.get('name')!r}.")
+        if any(r["code"] not in before_codes for r in rows_after):
+            problems.append("A new template appeared during the update — check list_my_workouts for a duplicate.")
 
-    # Don't fabricate the name when the row is missing; report the mismatch instead.
-    result_row = {"id": matching.get("id") if matching else row["id"], "code": row["code"],
-                  "name": matching.get("name") if matching else None}
-    out = {**_verified(app, body, result_row), **avoided, **_fact_guard(app)}
+    if matching is not None and not _receipt_matches(receipt, matching, app.api.device_type, previous_id=body["id"]):
+        problems.append("The save receipt does not match the updated workout template.")
+        matching = None
+    result = _verified(app, body, matching) if matching is not None else {**_template_result(body, row), "name": None}
+    out = {**result, **avoided, **_fact_guard(app)}
     if exercises is not None:
         dropped = [a.get("title") or str(a.get("actionLibraryId")) for a in unused
                    if a.get("counterweight") or a.get("counterweight2")]
@@ -448,13 +484,24 @@ def update_workout(
         out["verified"] = False
         out["mismatches"] = problems + out.get("mismatches", [])
         out["warning"] = ("The update didn't apply as expected — check list_my_workouts and the "
-                          "Speediance app before training.")
+                          "Speediance app before retrying or training.")
     return out
 
 
-def delete_workout(app: App, template_id: str | int) -> JsonObject:
+@pin_template_scope
+def delete_workout(app: App, template_id: TemplateHandle) -> JsonObject:
     """Permanently delete a custom template, by `code` (preferred) or numeric id. Not reversible —
     only when the user asked for it."""
-    row = _row_by_code(app, template_id)
-    app.api.delete_template(row["id"])
+    row = select_template(app, template_id)
+    selected_id, code = template_pair(row)
+    try:
+        app.api.delete_template(selected_id)
+    except SpeedianceError as exc:
+        raise template_write_error(app, exc) from exc
+    try:
+        rows_after = template_rows(app)
+    except (SpeedianceError, ToolError) as exc:
+        raise ToolError(f"Could not read a valid template list after deleting. {CHECK_BEFORE_RETRY}") from exc
+    if any(int(r["id"]) == selected_id or r["code"] == code for r in rows_after):
+        raise ToolError(f"The deleted template's id or code is still listed. {CHECK_BEFORE_RETRY}")
     return {"deleted": True, "code": row["code"], "name": row.get("name")}
