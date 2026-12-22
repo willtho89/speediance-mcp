@@ -828,6 +828,27 @@ class TestJobs(unittest.TestCase):
                 else:
                     self.assertEqual(state["pending_write"]["operation"], "create")
 
+    def test_copy_count_must_agree_at_every_inventory_before_booking(self):
+        for conflict_at in (1, 2, 3):
+            with self.subTest(conflict_at=conflict_at):
+                app, fake, settings, today, _, store = self.followup_fixture(derive=True)
+                reads = 0
+
+                def inventory(req, store=store, conflict_at=conflict_at):
+                    nonlocal reads
+                    if store.posts:
+                        reads += 1
+                        if reads == conflict_at:
+                            return [store.rows[0], dict(store.rows[1], actionNum=2)]
+                    return store.rows
+
+                fake.routes["GET", fx.TEMPLATES_PATH] = inventory
+                state = {}
+                followup.run(app, noon(today), settings, state, lambda _: None)
+                self.assertEqual(reads, conflict_at)
+                self.assertEqual(state["pending_write"]["operation"], "create")
+                self.assertEqual([r.url.path for r in fake.requests if r.method == "POST"], [fx.SAVE_TEMPLATE_PATH])
+
     def test_conflicting_creation_detail_holds_booking(self):
         for change in ({"name": "Changed"}, {"isDeprecated": True}):
             with self.subTest(change=change):

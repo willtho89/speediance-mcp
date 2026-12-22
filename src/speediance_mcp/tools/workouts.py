@@ -103,7 +103,10 @@ def _check_copy_action(action: JsonObject, item: LibraryExercise, unit: str) -> 
 
 def _active_detail(detail: JsonObject, row: TemplateRow) -> bool:
     deprecated = detail.get("isDeprecated", False)
-    return (detail.get("name") == row["name"] and type(deprecated) in (int, bool, str)
+    actions = detail.get("actionLibraryList")
+    return (isinstance(actions, list) and all(count is None or str(count) == str(len(actions))
+                                               for count in (row.get("actionNum"), detail.get("actionNum")))
+            and detail.get("name") == row["name"] and type(deprecated) in (int, bool, str)
             and deprecated in (False, "0", "false"))
 
 
@@ -389,7 +392,7 @@ def _verified(app: App, body: JsonObject, row: TemplateRow) -> JsonObject:
         stored = app.api.template(row["code"])
         mismatches = _detail_identity_problems(stored, row, app.api.device_type, require_pair=app.coach)
         if app.coach and stored is not None and not mismatches and not _active_detail(stored, row):
-            mismatches.append("The saved template changed name or is no longer active.")
+            mismatches.append("The saved template name, exercise count or active state could not be confirmed.")
     except SpeedianceError:
         stored = None
         mismatches = ["Could not read the template detail after saving."]
@@ -446,7 +449,7 @@ def create_workout(app: App, name: str, exercises: list[JsonObject]) -> JsonObje
 @pin_template_scope
 def _create_workout(
     app: App, name: str, exercises: list[JsonObject], *,
-    before_write: Callable[[list[TemplateRow]], None] | None = None,
+    before_write: Callable[[list[TemplateRow], JsonObject], None] | None = None,
 ) -> JsonObject:
     name = _clean_name(name)
     specs = _resolve_specs(app, exercises)
@@ -455,7 +458,7 @@ def _create_workout(
     baseline = template_rows(app, for_creation=True)
     before_ids, before_codes = {int(r["id"]) for r in baseline}, {r["code"] for r in baseline}
     if before_write is not None:
-        before_write(baseline)
+        before_write(baseline, body)
     try:
         receipt = app.api.save_template(body)
     except Rejected as exc:

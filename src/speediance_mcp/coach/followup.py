@@ -218,6 +218,7 @@ def run(app: App, now: datetime, settings: Jobs, state: JsonObject, save: Callab
         return mark("review", messages.constraints)
     rows = template_rows(app, for_creation=True)
     pair = _named_pair(rows, name)
+    copied: JsonObject | None = None
     rule = settings.derive
     review_template = messages.template.format(name=name)
     if rule and target.weekday() == rule.target:
@@ -230,13 +231,15 @@ def run(app: App, now: datetime, settings: Jobs, state: JsonObject, save: Callab
         source_name = settings.schedule[rule.source]
         expected_source = _named_pair(rows, source_name)
 
-        def before_create(baseline: list[TemplateRow]) -> None:
+        def before_create(baseline: list[TemplateRow], body: JsonObject) -> None:
+            nonlocal copied
             if expected_source is None or _named_pair(baseline, source_name) != expected_source:
                 raise ToolError("The source template changed before creation.")
             if conflicts(baseline):
                 raise ToolError("The target name or an alias is no longer absent from the template list.")
             if app.api.unit != rule.unit or _copy_plan(app, rule, baseline, expected_source) != plan:
                 raise ToolError("The source prescription changed before creation.")
+            copied = body
             begin_write("create", "creating")
 
         if pair is None and name == name.strip() and not state.get("copy_seen") and not conflicts(rows):
@@ -245,16 +248,16 @@ def run(app: App, now: datetime, settings: Jobs, state: JsonObject, save: Callab
                 try:
                     created = workouts._create_workout(app, name, plan, before_write=before_create)
                     if created.get("verified") is True and created.get("name") == name:
-                        fresh = _named_pair(template_rows(app, for_creation=True), name)
-                        if fresh == (positive_id(created.get("id")), created.get("code")):
+                        inventory = template_rows(app, for_creation=True)
+                        fresh = _named_pair(inventory, name)
+                        if fresh and fresh == (positive_id(created.get("id")), created.get("code")):
+                            row = select_template(app, fresh[1], rows=inventory)
+                            workouts._check_preserved_exercise_count(row, len(plan))
                             pair = fresh
                 except _Occupied:
                     return mark("occupied")
                 except Exception:
                     return mark("review", review_template)
-                if pair:
-                    state["pending_write"] = None
-                    mark("created")
         if pair:
             state["copy_seen"] = True
     if not pair:
@@ -265,6 +268,12 @@ def run(app: App, now: datetime, settings: Jobs, state: JsonObject, save: Callab
     def before_booking(inventory: list[TemplateRow]) -> None:
         if _named_pair(inventory, name) != expected or any(not (r["name"] or "").strip() for r in inventory):
             raise ToolError("The scheduled template name or identity changed.")
+        if copied is not None:
+            row = select_template(app, code, rows=inventory)
+            if not workouts._verified(app, copied, row)["verified"]:
+                raise ToolError("The newly created template changed before booking.")
+            state["pending_write"] = None
+            mark("created")
         begin_write("book", "booking", id=expected[0], code=code)
 
     try:
@@ -272,7 +281,8 @@ def run(app: App, now: datetime, settings: Jobs, state: JsonObject, save: Callab
     except _Occupied:
         return mark("occupied")
     except Exception:
-        return mark("review", messages.unconfirmed.format(date=target) if state.get("pending_write") is not None
+        pending = state.get("pending_write")
+        return mark("review", messages.unconfirmed.format(date=target) if pending and pending.get("operation") == "book"
                     else review_template)
     if result.get("date") == str(target) and result.get("code") == code:
         state["pending_write"] = None
