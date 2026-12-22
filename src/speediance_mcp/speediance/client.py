@@ -125,53 +125,42 @@ def _has_partial_marker(metadata: dict) -> bool:
     )
 
 
-def _check_complete_detail(resp: httpx2.Response, body: Any, data: Any) -> None:
+def _check_complete_snapshot(
+    resp: httpx2.Response, *objects: Any, label: str, list_count: int | None = None,
+) -> None:
+    partial = f"Speediance returned a partial {label}."
+    wrong_length = "Speediance list length disagrees with the reported total."
     if _is_partial_response(resp):
-        raise SpeedianceError("Speediance returned a partial template detail.")
-    for obj in (body, data):
+        raise SpeedianceError(partial)
+    if list_count is not None and resp.headers.get("X-Total-Count", str(list_count)) != str(list_count):
+        raise SpeedianceError(wrong_length)
+
+    # Only an empty list may explicitly report zero pages. A later page is
+    # incomplete even if it's the last one; no metadata source can override another.
+    allowed_pages = ("0", "1") if list_count == 0 else ("1",)
+    total_pages = None
+    for obj in objects:
         if not isinstance(obj, dict):
             continue
         for metadata in (obj, obj.get("pagination")):
             if not isinstance(metadata, dict):
                 continue
             if (_has_partial_marker(metadata) or metadata.get("complete") is False
-                    or metadata.get("isComplete") is False):
-                raise SpeedianceError("Speediance returned a partial template detail.")
-
-
-def _check_complete_list(resp: httpx2.Response, body: Any, data: Any) -> None:
-    # Check before unwrapping `data`: a list (including []) is not proof of completeness.
-    if _is_partial_response(resp):
-        raise SpeedianceError("Speediance returned a partial list.")
-    if not isinstance(data, list):
-        return  # The endpoint checks the expected response shape.
-    count = len(data)
-    if resp.headers.get("X-Total-Count", str(count)) != str(count):
-        raise SpeedianceError("Speediance list length disagrees with the reported total.")
-    if not isinstance(body, dict):
-        return
-    total_pages = None
-    for metadata in (body, body.get("pagination")):
-        if not isinstance(metadata, dict):
-            continue
-        if _has_partial_marker(metadata):
-            raise SpeedianceError("Speediance returned a partial list.")
-        # A later page is incomplete even if it's the last one. Neither metadata source
-        # may override a partial or contradictory report from the other.
-        if str(metadata.get("pageNo", 1)) != "1":
-            raise SpeedianceError("Speediance returned a partial list.")
-        if "totalPages" in metadata:
-            pages = str(metadata["totalPages"])
-            if pages not in (("1",) if count else ("0", "1")):
-                raise SpeedianceError("Speediance returned a partial list.")
-            if total_pages is not None and pages != total_pages:
-                raise SpeedianceError("Speediance returned conflicting list page counts.")
-            total_pages = pages
-        for key in ("total", "totalCount"):
-            if key in metadata:
-                total = metadata[key]
-                if not ((type(total) is int and total == count) or total == str(count)):
-                    raise SpeedianceError("Speediance list length disagrees with the reported total.")
+                    or metadata.get("isComplete") is False or str(metadata.get("pageNo", 1)) != "1"):
+                raise SpeedianceError(partial)
+            if "totalPages" in metadata:
+                pages = str(metadata["totalPages"])
+                if pages not in allowed_pages:
+                    raise SpeedianceError(partial)
+                if total_pages is not None and pages != total_pages:
+                    raise SpeedianceError(f"Speediance returned conflicting {label} page counts.")
+                total_pages = pages
+            if list_count is not None:
+                for key in ("total", "totalCount"):
+                    if key in metadata:
+                        total = metadata[key]
+                        if not ((type(total) is int and total == list_count) or total == str(list_count)):
+                            raise SpeedianceError(wrong_length)
 
 
 class SpeedianceClient:
@@ -321,9 +310,9 @@ class SpeedianceClient:
             raise SpeedianceError("Speediance returned no valid acknowledgement for the template change.")
         data = body.get("data") if is_dict else body
         if require_complete_list:
-            _check_complete_list(resp, body, data)
+            _check_complete_snapshot(resp, body, label="list", list_count=len(data) if isinstance(data, list) else None)
         if require_complete_detail:
-            _check_complete_detail(resp, body, data)
+            _check_complete_snapshot(resp, body, data, label="template detail")
         return data
 
     def get(self, path: str, params=None, *, language: str | None = None) -> Any:

@@ -165,37 +165,48 @@ class TestUpdateIdentity(unittest.TestCase):
 
     @staticmethod
     def partial_details():
-        return (
-            (206, {}, {}),
-            (200, {"Content-Range": "items 0-0/2"}, {}),
-            (200, {}, {"partial": True}),
-            (200, {}, {"pagination": {"isPartial": True}}),
-        )
+        yield 206, {}, {}, {}
+        yield 200, {"Content-Range": "items 0-0/2"}, {}, {}
+        yield 200, {}, {"partial": True}, {}
+        yield 200, {}, {"pagination": {"isPartial": True}}, {}
+        complete = {"pageNo": 1, "totalPages": 1, "complete": True}
+        for marker in (
+            {"pageNo": 1, "totalPages": 2},
+            {"pageNo": "2", "totalPages": "2", "hasNext": False},
+            {"pageNo": 2, "totalPages": 1},
+        ):
+            yield 200, {}, {**marker, "pagination": complete}, {}
+            yield 200, {}, {**complete, "pagination": marker}, {}
+            yield 200, {}, complete, marker
+            yield 200, {}, complete, {**complete, "pagination": marker}
+        yield 200, {}, {"totalPages": 1}, {"pagination": {"totalPages": 0}}
+        yield 200, {}, {"pagination": {"totalPages": 2}}, complete
 
     def test_partial_detail_cannot_drop_an_exercise_when_renaming(self):
-        for status, headers, metadata in self.partial_details():
-            with self.subTest(status=status, headers=headers, metadata=metadata):
+        for status, headers, envelope, data in self.partial_details():
+            with self.subTest(status=status, headers=headers, envelope=envelope, data=data):
                 store = TemplateStore()
                 row = store.rows[0]
                 row.pop("actionNum")
                 detail = store.details[row["code"]]
                 first, = detail["actionLibraryList"]
-                detail["actionLibraryList"].append({**first, "sort": 2})
+                second = {**first, "sort": 2}
+                detail["actionLibraryList"].append(second)
                 routes = store.routes()
                 routes[("GET", fx.TEMPLATE_DETAIL_PATH)] = httpx2.Response(status, headers=headers, json={
-                    "code": 0, "data": {**detail, "actionLibraryList": [first]}, **metadata,
+                    "code": 0, "data": {**detail, "actionLibraryList": [first], **data}, **envelope,
                 })
                 app, fake = make_app(self, routes)
                 try:
                     with self.assertRaisesRegex(ToolError, "workout template detail"):
                         workouts.update_workout(app, row["code"], name="Edited")
                 finally:
-                    self.assertEqual(fake.calls("POST", fx.SAVE_TEMPLATE_PATH), [])
-                self.assertEqual(len(store.details[row["code"]]["actionLibraryList"]), 2)
+                    self.assertEqual([r for r in fake.requests if r.method in {"POST", "DELETE"}], [])
+                    self.assertEqual(store.details[row["code"]]["actionLibraryList"], [first, second])
 
     def test_partial_detail_readback_does_not_verify_a_rename(self):
-        for status, headers, metadata in self.partial_details():
-            with self.subTest(status=status, headers=headers, metadata=metadata):
+        for status, headers, envelope, data in self.partial_details():
+            with self.subTest(status=status, headers=headers, envelope=envelope, data=data):
                 store = TemplateStore()
                 row = store.rows[0]
                 routes = store.routes()
@@ -206,15 +217,46 @@ class TestUpdateIdentity(unittest.TestCase):
                     body = original(request)
                     if not store.posts:
                         return body
-                    return httpx2.Response(status, headers=headers, json={"code": 0, "data": body, **metadata})
+                    return httpx2.Response(status, headers=headers, json={
+                        "code": 0, "data": {**body, **data}, **envelope,
+                    })
 
                 routes[key] = detail
                 app, fake = make_app(self, routes)
                 result = workouts.update_workout(app, row["code"], name="Edited")
                 self.assertFalse(result["verified"])
                 self.assertIn("before retrying", result["warning"])
-                self.assertEqual(len(fake.calls("POST", fx.SAVE_TEMPLATE_PATH)), 1)
+                self.assertEqual([r.method for r in fake.requests if r.method in {"POST", "DELETE"}], ["POST"])
                 self.assertEqual(len(fake.calls(*key)), 2)
+
+    def test_complete_detail_metadata_allows_rename_without_losing_exercises(self):
+        store = TemplateStore()
+        row = store.rows[0]
+        row.pop("actionNum")
+        entries = store.details[row["code"]]["actionLibraryList"]
+        first, = entries
+        entries.append({**first, "sort": 2})
+        routes = store.routes()
+        key = ("GET", fx.TEMPLATE_DETAIL_PATH)
+        original = routes[key]
+
+        def detail(request):
+            return httpx2.Response(200, json={
+                "code": 0, "pageNo": 1, "complete": True,
+                "pagination": {"totalPages": 1, "hasMore": False},
+                "data": {**original(request), "isComplete": True, "totalPages": "1",
+                         "pagination": {"pageNo": "1", "nextPage": None}},
+            })
+
+        routes[key] = detail
+        app, fake = make_app(self, routes)
+        result = workouts.update_workout(app, row["code"], name="Edited")
+        self.assertTrue(result["verified"])
+        saved, = store.posts
+        self.assertEqual(saved["name"], "Edited")
+        self.assertEqual(len(saved["actionLibraryList"]), 2)
+        self.assertEqual(len(store.details[row["code"]]["actionLibraryList"]), 2)
+        self.assertEqual(len(fake.calls(*key)), 2)
 
     def test_update_does_not_verify_a_conflicting_receipt(self):
         code = fx.TEMPLATES[0]["code"]
@@ -416,6 +458,13 @@ class TestCreateIdentity(unittest.TestCase):
 
 
 class TestDeleteIdentity(unittest.TestCase):
+    @staticmethod
+    def incomplete_list_flags(count):
+        complete = {"pageNo": 1, "totalPages": 1, "totalCount": count, "hasMore": False}
+        for flag, other in (("complete", "isComplete"), ("isComplete", "complete")):
+            yield {**complete, flag: False, "pagination": {**complete, other: True}}
+            yield {**complete, other: True, "pagination": {**complete, flag: False}}
+
     def test_partial_template_list_cannot_authorize_deletion(self):
         row = {"id": 7, "code": "42"}  # A missing row could have numeric ID 42.
         for status, headers in ((206, {"Content-Range": "items 0-0/2"}), (206, {}),
@@ -465,6 +514,21 @@ class TestDeleteIdentity(unittest.TestCase):
                 finally:
                     self.assertEqual([r.method for r in fake.requests], ["GET"])
 
+    def test_incomplete_list_flags_cannot_authorize_deletion(self):
+        row = {"id": 7, "code": "42"}  # A missing row could have numeric ID 42.
+        for metadata in self.incomplete_list_flags(1):
+            with self.subTest(metadata=metadata):
+                partial = httpx2.Response(200, headers={"X-Total-Count": "1"},
+                                          json={"code": 0, "data": [row], **metadata})
+                snapshots = iter([partial, []])
+                app, fake = make_app(self, {("GET", fx.TEMPLATES_PATH): lambda _: next(snapshots),
+                                            ("DELETE", fx.DELETE_TEMPLATE_PATH): True})
+                try:
+                    with self.assertRaisesRegex(ToolError, "workout template list"):
+                        workouts.delete_workout(app, 42)
+                finally:
+                    self.assertEqual([r.method for r in fake.requests], ["GET"])
+
     def test_explicit_partial_metadata_cannot_confirm_deletion(self):
         row = {"id": 7, "code": "target"}
         for headers, metadata in (
@@ -478,6 +542,7 @@ class TestDeleteIdentity(unittest.TestCase):
             ({}, {"pageNo": 1, "totalPages": 2}),
             ({}, {"pagination": {"pageNo": 2, "totalPages": 2, "hasNext": False}}),
             ({}, {"totalPages": 0, "pagination": {"totalPages": 1}}),
+            *(({"X-Total-Count": "0"}, metadata) for metadata in self.incomplete_list_flags(0)),
         ):
             with self.subTest(headers=headers, metadata=metadata):
                 partial = httpx2.Response(200, headers=headers, json={"code": 0, "data": [], **metadata})
@@ -486,24 +551,26 @@ class TestDeleteIdentity(unittest.TestCase):
                                             ("DELETE", fx.DELETE_TEMPLATE_PATH): True})
                 with self.assertRaisesRegex(ToolError, "before retrying"):
                     workouts.delete_workout(app, "target")
-                self.assertEqual(len(fake.calls("DELETE", fx.DELETE_TEMPLATE_PATH)), 1)
+                self.assertEqual([r.method for r in fake.requests], ["GET", "DELETE", "GET"])
 
     def test_complete_metadata_does_not_block_deletion(self):
-        row = {"id": 7, "code": "target"}
+        row = {"id": 7, "code": "42"}
         snapshots = iter([
             httpx2.Response(200, headers={"X-Total-Count": "1"}, json={
-                "code": 0, "data": [row], "pagination": {"totalCount": 1, "nextPage": None,
-                                                          "pageNo": "1", "totalPages": "1"},
+                "code": 0, "data": [row], "complete": True,
+                "pagination": {"totalCount": 1, "nextPage": None, "pageNo": "1", "totalPages": "1",
+                               "isComplete": True},
             }),
             httpx2.Response(200, json={
                 "code": 0, "data": [], "total": 0, "partial": False, "hasMore": False,
-                "pageNo": 1, "totalPages": 0,
+                "pageNo": 1, "totalPages": 0, "pagination": {"totalPages": "0", "complete": True},
             }),
         ])
         app, fake = make_app(self, {("GET", fx.TEMPLATES_PATH): lambda _: next(snapshots),
                                     ("DELETE", fx.DELETE_TEMPLATE_PATH): True})
-        self.assertTrue(workouts.delete_workout(app, "target")["deleted"])
-        self.assertEqual(len(fake.calls("DELETE", fx.DELETE_TEMPLATE_PATH)), 1)
+        self.assertTrue(workouts.delete_workout(app, 42)["deleted"])
+        request, = fake.calls("DELETE", fx.DELETE_TEMPLATE_PATH)
+        self.assertEqual(request.url.params["ids"], "7")
 
     def test_error_envelope_with_empty_readback_is_not_proof_of_deletion(self):
         row = {"id": 7, "code": "target"}
