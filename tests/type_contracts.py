@@ -7,6 +7,7 @@ from speediance_mcp.server import bind
 from speediance_mcp.speediance.muscles import attribute, muscle_index
 from speediance_mcp.speediance.parsing import downsample, normalize_session
 from speediance_mcp.speediance.writes import validate_sets
+from speediance_mcp.tools import health, performance
 from speediance_mcp.tools.context import App
 from speediance_mcp.tools.sessions import get_training_stats, get_weekly_training_summary
 
@@ -27,3 +28,11 @@ def check_contracts(app: App, payload: object) -> None:
     bound = bind(get_training_stats, app)
     assert_type(bound(start="2026-01-01", end="2026-01-07")["sessions"], int)
     assert_type(get_weekly_training_summary(app)["weeks"][0]["volume"], float)
+    traces = performance.get_rep_analysis(app, 1)["exercises"][0]["sets"]
+    assert_type(traces[0]["left"][0]["watts"], float | None)
+    velocity = performance.get_velocity_loss(app, 1)["exercises"][0]["sets"][0]["right"]
+    if velocity:
+        assert_type(velocity["lossPct"], float | None)
+    assert_type(performance.get_strength_balance(app)["comparisons"][0]["gapPct"], float)
+    assert_type(health.get_training_load_trend(app)["days"][0]["load"], float | None)
+    assert_type(health.get_strength_assessment(app)["regions"]["legs"]["estimated1RM"], float | None)
