@@ -11,3 +11,4 @@
 !src/speediance_mcp/**/*.py
 **/__pycache__/
 **/*.py[cod]
+!src/speediance_mcp/py.typed

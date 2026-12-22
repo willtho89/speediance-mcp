@@ -265,7 +265,9 @@ class SpeedianceAPI:
         try:
             cached = json.loads(path.read_text(encoding="utf-8"))
             if self._clock() - float(cached["fetched_at"]) < LIBRARY_TTL:
-                return cached["items"]
+                items = cached["items"]
+                if isinstance(items, list) and all(isinstance(item, dict) for item in items):
+                    return items
         except (OSError, ValueError, KeyError, TypeError):
             pass
         return None

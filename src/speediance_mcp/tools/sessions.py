@@ -1,6 +1,12 @@
 from __future__ import annotations
 
 import datetime as dt
+from typing import Annotated, TypedDict
+
+from pydantic import Field
+
+from ..models import JsonObject
+from .context import App
 
 from mcp.server.mcpserver.exceptions import ToolError
 
@@ -261,3 +267,57 @@ def get_training_stats(app, start: str, end: str) -> dict:
             "energyKJ": round((stats.get("totalEnergy") or 0) / 1000, 1),
             "note": "Minutes, calories, volume and energy are Speediance's range totals, which include activity "
                     "imported from a connected phone health app. The session counts are gym sessions only."}
+
+
+class TrainingWeek(TypedDict):
+    start: str
+    end: str
+    sessions: int
+    trainingDays: int
+    trainingMinutes: int
+    volume: float
+    manualSessions: int
+    phoneActivities: int
+
+
+class WeeklySummary(TypedDict):
+    displayUnit: str
+    weeks: list[TrainingWeek]
+
+
+def get_weekly_training_summary(
+    app: App, weeks: Annotated[int, Field(strict=True, ge=1, le=52)] = 4,
+) -> WeeklySummary:
+    """Compare 1 to 52 Monday-to-Sunday weeks, oldest first, including empty weeks and
+    the current week through today. Counts distinct training days and sums session minutes
+    and volume in displayUnit from Speediance history. Sessions include manual entries
+    (also counted in manualSessions). Phone imports only count toward phoneActivities.
+    Local-only off-machine logs are excluded."""
+    if type(weeks) is not int or not 1 <= weeks <= 52:
+        raise ToolError("weeks must be a whole number between 1 and 52.")
+    today = app.api.today()
+    first = today - dt.timedelta(weeks=weeks - 1, days=today.weekday())
+    buckets: list[list[JsonObject]] = [[] for _ in range(weeks)]
+    for record in app.api.history(first.isoformat(), today.isoformat()):
+        try:
+            day = dt.date.fromisoformat(str(record.get("startTime", ""))[:10])
+        except ValueError:
+            continue
+        if first <= day <= today:
+            buckets[(day - first).days // 7].append(record)
+
+    result: list[TrainingWeek] = []
+    for offset, records in enumerate(buckets):
+        start = first + dt.timedelta(weeks=offset)
+        trained = [r for r in records if not is_health_import(r)]
+        result.append({
+            "start": start.isoformat(),
+            "end": min(start + dt.timedelta(days=6), today).isoformat(),
+            "sessions": len(trained),
+            "trainingDays": len({r["startTime"][:10] for r in trained}),
+            "trainingMinutes": round(sum(r.get("trainingTime") or 0 for r in trained) / 60),
+            "volume": round(sum(r.get("totalCapacity") or 0 for r in trained), 2),
+            "manualSessions": sum(r.get("type") == MANUAL_TYPE for r in trained),
+            "phoneActivities": len(records) - len(trained),
+        })
+    return {"displayUnit": app.api.unit, "weeks": result}

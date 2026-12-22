@@ -24,7 +24,7 @@ speediance-mcp = "speediance_mcp.cli:main"
 
 [tool.hatch.build.targets.wheel]
 sources = ["src"]
-include = ["/src/speediance_mcp/**/*.py"]
+include = ["/src/speediance_mcp/**/*.py", "/src/speediance_mcp/py.typed"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/pyproject.toml", "/README.md", "/LICENSE", "/CHANGELOG.md", "/src/speediance_mcp/**/*.py", "/tests/**/*.py"]
+include = ["/pyproject.toml", "/README.md", "/LICENSE", "/CHANGELOG.md", "/src/speediance_mcp/**/*.py", "/src/speediance_mcp/py.typed", "/tests/**/*.py"]
