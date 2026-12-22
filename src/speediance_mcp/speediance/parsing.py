@@ -30,6 +30,19 @@ def whole_number(value: object) -> int | None:
     return int(number) if number is not None and float(number).is_integer() else None
 
 
+def exercise_group_id(value: object) -> int | None:
+    """Normalize a positive library ID without rounding or treating bool as int."""
+    if isinstance(value, str):
+        value = value.strip()
+        if not value.isascii() or not value.isdecimal():
+            return None
+        try:
+            value = int(value)
+        except ValueError:
+            return None
+    return value if type(value) is int and value > 0 else None
+
+
 def _num(value: object) -> float | None:
     if not isinstance(value, (int, float, str)):
         return None
@@ -165,7 +178,8 @@ def parse_list_exercises(payload: object) -> list[Exercise]:
         is_barbell = raw.get("isBarbell") in (1, "1")
         entries = [_list_set(kind, s, i, is_barbell=is_barbell) for i, s in enumerate(raw.get("finishedReps") or [], 1)
                    if isinstance(s, dict)]
-        exercise = summarize_sets(raw.get("actionLibraryName"), raw.get("actionLibraryGroupId"), kind, entries)
+        group_id = exercise_group_id(raw.get("actionLibraryGroupId"))
+        exercise = summarize_sets(raw.get("actionLibraryName"), group_id, kind, entries)
         # These are service flags (observed on custom sessions), not records computed from sets.
         flags = [(raw.get(key), label) for key, label in PB_FLAGS]
         if any(value in (0, 1, "0", "1") for value, _ in flags):
@@ -225,7 +239,8 @@ def parse_free_exercises(payload: object) -> tuple[list[Exercise], list[str]]:
                 "side": _side(summary.get("leftRight")),
                 "maxHeartRate": _heart(summary.get("maxHeartRate")),
             })
-        out.append(summarize_sets(action.get("actionLibraryName"), action.get("groupId"), kind, entries))
+        group_id = exercise_group_id(action.get("groupId"))
+        out.append(summarize_sets(action.get("actionLibraryName"), group_id, kind, entries))
     return out, ([warning] if warning else [])
 
 

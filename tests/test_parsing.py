@@ -67,6 +67,25 @@ class TestHelpers(unittest.TestCase):
             self.assertEqual(parsing.parse_list_exercises(raw)[0]["weights"], [39.0, 39.0])
 
 
+class TestExerciseGroupIds(unittest.TestCase):
+    def test_both_formats_normalize_ids_without_loss(self):
+        large_id = 9_007_199_254_740_993
+        cases = [(321, 321), ("321", 321), (large_id, large_id), (str(large_id), large_id)]
+        cases.extend((invalid, None) for invalid in
+                     (None, True, False, 0, "0", -1, "-1", 321.5, "321.5", "321.0000000000000001",
+                      float("nan"), "Infinity", "unknown", "3_21", "", [], {}, "9" * 5000))
+        for route, field in (("cttTrainingInfoDetail", "actionLibraryGroupId"), ("freeTraining", "groupId")):
+            actions = [{}, *({field: value} for value, _ in cases)]
+            payload = {"actionList": actions} if route == "freeTraining" else actions
+            missing, *exercises = parsing.normalize_session(route, payload)["exercises"]
+            self.assertIsNone(missing["groupId"])
+            for exercise, (value, expected) in zip(exercises, cases, strict=True):
+                with self.subTest(route=route, value=repr(value)[:80]):
+                    actual = exercise["groupId"]
+                    self.assertEqual(actual, expected)
+                    self.assertIs(type(actual), type(expected))
+
+
 class TestListExercises(unittest.TestCase):
     def test_worked_sets_skipped_sets_and_loads(self):
         row, fly = parsing.parse_list_exercises(fx.CTT_5001)

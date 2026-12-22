@@ -7,7 +7,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from ..models import Exercise, JsonObject, SetLog
 from ..speediance import offmachine as offmachine_adapt
 from ..speediance.muscles import attribute, muscle_index, ratios, untrained
-from ..speediance.parsing import KG_LB_SCALE, epley, round_half
+from ..speediance.parsing import KG_LB_SCALE, epley, nonnegative, round_half
 from ._common import (
     is_health_import,
     other_activity,
@@ -97,7 +97,8 @@ def get_athlete_snapshot(app: App, days: int = 14) -> JsonObject:
 
 
 def strength_movements(app: App, days: int) -> tuple[list[JsonObject], int]:
-    rows = [r for r in _recent(app, max(1, int(days))) if (r.get("totalCapacity") or 0) > 0][:MAX_SESSIONS_SCANNED]
+    rows = [r for r in _recent(app, max(1, int(days)))
+            if nonnegative(r.get("totalCapacity"))][:MAX_SESSIONS_SCANNED]
     movements: dict[int | str, JsonObject] = {}
     for record in rows:  # newest first
         date = str(record.get("startTime", ""))[:10]

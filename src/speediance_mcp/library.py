@@ -5,6 +5,7 @@ from __future__ import annotations
 from math import isfinite
 
 from .models import JsonObject, LibraryExercise
+from .speediance.parsing import exercise_group_id as exercise_group_id
 from .speediance.parsing import kind_of
 
 
@@ -21,19 +22,6 @@ def accessory_names(catalog: list[JsonObject]) -> dict[int, str]:
 
 def _ids(csv: object) -> list[int]:
     return [int(x) for x in str(csv or "").split(",") if x.strip().isdigit()]
-
-
-def exercise_group_id(value: object) -> int | None:
-    """Normalize a positive library ID without rounding or treating bool as int."""
-    if isinstance(value, str):
-        value = value.strip()
-        if not value.isascii() or not value.isdecimal():
-            return None
-        try:
-            value = int(value)
-        except ValueError:
-            return None
-    return value if type(value) is int and value > 0 else None
 
 
 def _recommended_weight_kg(value: object) -> float | None:
