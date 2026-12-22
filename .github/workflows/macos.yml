@@ -13,7 +13,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        # 3.13.18 is source-only; 3.13.17 is the last macOS binary in setup-python.
+        python: ['3.13.17', '3.14.11', '3.15.3']
     runs-on: macos-latest
     timeout-minutes: 20
     steps:

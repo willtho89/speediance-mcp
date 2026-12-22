@@ -1,6 +1,6 @@
 # Maintainer release checks
 
-Normal pushes and pull requests run the required Linux and Windows matrix (Python 3.10–3.14),
+Normal pushes and pull requests run the required Linux and Windows matrix (CPython 3.13, 3.14 and 3.15),
 check the wheel and sdist, and build and smoke AMD64 and ARM64 containers on native runners
 without publishing anything. The container smoke uses an isolated volume and no network: it exercises
 MCP stdio, seeds synthetic credentials, checks persistence and confirms the HTTP OAuth gate locally.
@@ -10,6 +10,14 @@ for pull requests and pushes to `main`. It is not called by the release workflow
 configured as a required check. Report runner delays or cancellations separately from test results.
 Do not wait for unavailable macOS runners, but do not merge or publish with a confirmed, unresolved
 macOS test failure.
+
+Use stable patches only. Linux tests, package builds, the release check and the pinned container base
+use 3.13.18 for the minimum supported series. Windows and macOS CI use 3.13.17 because
+[CPython 3.13.18 ships as source only](https://www.python.org/downloads/release/python-31318/) and
+`setup-python` does not provide it on those runners. All three runner platforms use 3.14.11 and 3.15.3.
+When updating the matrix, check the [CPython release status](https://devguide.python.org/versions/),
+the [latest stable patches](https://www.python.org/downloads/) and the
+[`setup-python` build manifest](https://github.com/actions/python-versions/blob/main/versions-manifest.json).
 
 Do not enable image publishing until the destination repository, workflow permissions and release
 path have been approved. A maintainer must configure the `ghcr-release` GitHub Actions environment
