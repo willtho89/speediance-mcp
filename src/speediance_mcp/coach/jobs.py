@@ -13,9 +13,8 @@ from zoneinfo import ZoneInfo
 
 from ..models import JsonObject
 from ..tools._common import parse_date
-from ..tools.calendar import completed_session
 from ..tools.context import App
-from . import followup, watch
+from . import activity, followup, watch
 from .settings import Jobs
 
 
@@ -36,45 +35,14 @@ def save(path: Path, state: JsonObject) -> None:
         Path(temporary).unlink(missing_ok=True)
 
 
-def _status(app: App, day: date, zone: ZoneInfo, now: datetime) -> str:
-    uncertain = False
-
-    def confirmed(row: JsonObject, *, history: bool = False) -> bool:
-        nonlocal uncertain
-        if not completed_session(row, from_history=history):
-            return False
-        try:
-            start, _ = followup.session_times(row, zone, now)
-            if not start or start.date() == day:
-                return True
-        except (ValueError, OverflowError):
-            pass
-        uncertain = True
-        return False
-
-    for entry in app.api.calendar(day.strftime("%Y-%m"), require_list=True):
-        if entry.get("date") != day.isoformat():
-            continue
-        plans = entry.get("trainingPlanList")
-        if not isinstance(plans, list) or not all(isinstance(p, dict) for p in plans):
-            uncertain = True
-        elif any(confirmed(p) for p in plans):
-            return "yes"
-    try:
-        for _, row in followup._history(app.api, day, day, zone):
-            if confirmed(row, history=True):
-                return "yes"
-    except (ValueError, OverflowError):
-        return "unknown"
-    return "unknown" if uncertain else "no"
-
-
 def run(app: App, settings: Jobs, role: str, *args: str) -> str:
     zone = ZoneInfo(settings.timezone)
     now = datetime.now(zone)
     if role == "status":
         day_text, = args
-        return _status(app, date.fromisoformat(parse_date(day_text)), zone, now)
+        day = date.fromisoformat(parse_date(day_text))
+        sessions, uncertain = activity.completed(app.api, day, day, zone, now)
+        return "yes" if sessions else "unknown" if uncertain else "no"
     if role not in ("followup", "watch") or args:
         raise ValueError("Unknown job.")
     messages = []

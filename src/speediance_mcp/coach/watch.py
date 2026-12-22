@@ -11,7 +11,7 @@ from ..speediance.routes import MANUAL_TYPE
 from ..tools._common import session_exercises
 from ..tools.calendar import completed_session
 from ..tools.context import App
-from .followup import session_times
+from .activity import session_times
 from .settings import Jobs, Messages
 
 type Movement = tuple[float, tuple[int | None, ...], tuple[int, ...], str]

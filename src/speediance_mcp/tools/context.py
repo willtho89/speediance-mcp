@@ -38,6 +38,7 @@ class App:
         self.home = Path(home) if home else data_dir()
         self.mode = mode
         self.coach = coach
+        self.coach_timezone = "UTC"
         self._transport = transport
         self._min_interval = min_interval
         self._today = today

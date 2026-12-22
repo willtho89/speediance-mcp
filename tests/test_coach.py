@@ -146,6 +146,21 @@ class TestCoach(unittest.TestCase):
             tools.schedule_workout(app, DATE, "a" * 24)
         self.assertFalse(fake.calls("POST", fx.RESERVE_PATH))
 
+    def test_http_calendar_excludes_future_completions_and_uses_local_month(self):
+        app, fake = setup(self)
+        app.coach_timezone = "Europe/Berlin"
+        fake.routes["GET", MONTH_PATH] = []
+        fake.routes["GET", fx.HISTORY_PATH] = fx.history_route([
+            dict(fx.HISTORY[0], startTime="2026-08-31T22:15Z", endTime="2026-08-31T22:50Z"),
+            dict(fx.HISTORY[1], startTime="2026-09-02T18:00", endTime="2026-09-02T19:00"),
+        ])
+        with patch("speediance_mcp.coach.tools.datetime") as clock:
+            clock.now.return_value = datetime.fromisoformat("2026-09-01T12:00+02:00")
+            self.assertFalse(tools.get_calendar(app, "2026-08")["days"])
+            day, = tools.get_calendar(app, "2026-09")["days"]
+            self.assertEqual(day["date"], "2026-09-01")
+            self.assertEqual([p["trainingId"] for p in day["trainingPlanList"]], [5000])
+
     def test_comparison_rejects_skips_and_duplicate_movements(self):
         item = {"groupId": 10, "kind": "reps", "name": "Example", "setLog": [{"weight": 20, "reps": 12}] * 2}
         self.assertIn(10, watch.comparable({"exercises": [item]}))
@@ -398,6 +413,37 @@ class TestJobs(unittest.TestCase):
         fake.routes["POST", fx.SAVE_TEMPLATE_PATH] = save
         followup.run(app, noon(today), settings, {}, lambda _: None)
         self.assertEqual([r.url.path for r in fake.requests if r.method == "POST"], [fx.SAVE_TEMPLATE_PATH])
+
+    def test_conflicting_calendar_times_cannot_confirm_the_same_session(self):
+        from speediance_mcp.coach import jobs
+
+        for derive, after in ((False, False), (True, False), (True, True)):
+            for start in ("10:00", "18:00"):
+                with self.subTest(derive=derive, after=after, start=start):
+                    app, fake, settings, _, history, store = self.followup_fixture(derive=derive)
+                    month = fake.routes["GET", MONTH_PATH]
+                    day = "2026-08-31"
+
+                    def calendar(req, month=month, after=after, store=store, start=start, day=day):
+                        rows = month(req)
+                        if not after or store.posts:
+                            for row in rows:
+                                if row["date"] == day:
+                                    row["trainingPlanList"] = [{"trainingId": 5000, "isFinish": 1,
+                                                                "startTime": f"{day}T{start}"}]
+                        return rows
+
+                    fake.routes["GET", MONTH_PATH] = calendar
+                    now = datetime(2026, 8, 31, 13)
+                    followup.run(app, now, settings, {}, lambda _: None)
+                    self.assertEqual(len(store.posts), int(after))
+                    self.assertFalse(fake.calls("POST", fx.RESERVE_PATH))
+                    with patch("speediance_mcp.coach.jobs.datetime") as clock:
+                        clock.now.return_value = now
+                        self.assertEqual(jobs.run(app, settings, "status", day), "unknown")
+                        self.assertFalse(tools.get_calendar(app, "2026-08")["days"])
+                        history.append(dict(history[0], trainingId=5010))
+                        self.assertEqual(jobs.run(app, settings, "status", day), "yes")
 
     def test_end_must_have_passed_in_local_time_including_overnight_sessions(self):
         for start, end, booked in (("2026-08-31T23:45", "2026-09-02T12:00", False),

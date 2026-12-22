@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterator
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
@@ -15,6 +15,8 @@ from ..speediance.client import SpeedianceError
 from ..tools import calendar, workouts
 from ..tools._template_identity import TemplateRow, positive_id, select_template, template_pair, template_rows
 from ..tools.context import App
+from .activity import _local_time, session_times
+from .activity import history as read_history
 from .settings import Derive, Jobs
 
 DAY = timedelta(days=1)
@@ -27,54 +29,6 @@ class Source(NamedTuple):
     start: str
     end: str
     duration: int
-
-
-def _local_time(stamp: datetime, zone: ZoneInfo) -> datetime:
-    if stamp.tzinfo is not None:
-        return stamp.astimezone(zone)
-    local = stamp.replace(tzinfo=zone)
-    # ZoneInfo gives the two folds different offsets in both gaps and repeated hours.
-    if local.replace(fold=0).utcoffset() != local.replace(fold=1).utcoffset():
-        raise ValueError("Missing offset for a skipped or repeated local time.")
-    return local
-
-
-def _timestamp(value: object) -> datetime:
-    if not isinstance(value, str) or len(value) <= 10:
-        raise ValueError("Missing session timestamp.")
-    return datetime.fromisoformat(value)
-
-
-def session_times(row: JsonObject, zone: ZoneInfo, now: datetime) -> tuple[datetime | None, datetime | None]:
-    """Validate all supplied times. Calendar entries can have a finish flag alone."""
-    start = _timestamp(row["startTime"]) if "startTime" in row else None
-    end = _timestamp(row["endTime"]) if "endTime" in row else None
-    if start and end and (start.tzinfo is None) != (end.tzinfo is None):
-        raise ValueError("Inconsistent source session timestamps.")
-    start = _local_time(start, zone) if start else None
-    end = _local_time(end, zone) if end else None
-    cutoff = _local_time(now, zone).astimezone(UTC)
-    if (start and start.astimezone(UTC) >= cutoff) or (end and end.astimezone(UTC) > cutoff):
-        raise ValueError("Session has not finished yet.")
-    if start and end and start.astimezone(UTC) >= end.astimezone(UTC):
-        raise ValueError("Inconsistent source session timestamps.")
-    if start and not end and "trainingTime" in row:
-        seconds = positive_id(row["trainingTime"])
-        if not seconds or start.astimezone(UTC) + timedelta(seconds=seconds) > cutoff:
-            raise ValueError("Unconfirmed session duration.")
-    return start, end
-
-
-def _history(api: SpeedianceAPI, first: date, last: date, zone: ZoneInfo) -> Iterator[tuple[datetime, JsonObject]]:
-    # A timestamp with an offset can fall on a different local date than the feed's date filter.
-    for row in api.history(str(first - DAY), str(last + DAY), require_list=True):
-        if "belongUserHealth" in row and calendar.reservation_flag(row["belongUserHealth"]):
-            continue
-        start = _timestamp(row.get("startTime"))
-        if start.tzinfo is not None:
-            start = start.astimezone(zone)
-        if first <= start.date() <= last:
-            yield start, row
 
 
 def finished(records: list[tuple[datetime, JsonObject]], settings: Jobs, now: datetime) -> Source | None:
@@ -203,7 +157,7 @@ def run(app: App, now: datetime, settings: Jobs, state: JsonObject, save: Callab
     try:
         now = _local_time(now, zone)
         today = now.date()
-        history = list(_history(app.api, today - DAY, today, zone))
+        history = list(read_history(app.api, today - DAY, today, zone))
         source = finished(history, settings, now)
     except (SpeedianceError, ValueError, OverflowError):
         return ""
@@ -238,14 +192,22 @@ def run(app: App, now: datetime, settings: Jobs, state: JsonObject, save: Callab
         try:
             for when, plans in entries(app.api, day, target):
                 if when == day:
-                    if any(str(p.get("trainingId")) == str(ident) and not calendar.completed_session(p)
-                           for p in plans):
+                    matching = [p for p in plans if positive_id(p.get("trainingId")) == ident]
+                    if len(matching) > 1:
                         return True
+                    for row in matching:
+                        start, end = session_times(row, zone, now)
+                        if (not calendar.completed_session(row)
+                                or (start and start.isoformat() != source.start)
+                                or (end and end.isoformat() != source.end)
+                                or ("trainingTime" in row and positive_id(row["trainingTime"]) != source.duration)
+                                or row.get("title", source.title) != source.title):
+                            return True
                 elif plans:
                     return True
             # Future reservations can be present in history alone. A later entry
             # blocks the whole interval and can never become the source here.
-            fresh = list(_history(app.api, today - DAY, target, zone))
+            fresh = list(read_history(app.api, today - DAY, target, zone))
             if any(start.date() > day for start, _ in fresh):
                 return True
             return (finished(fresh, settings, now) != source

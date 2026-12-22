@@ -123,7 +123,7 @@ async def listener(config: Path, role: str, settings: Jobs) -> AsyncIterator[Non
                     await asyncio.gather(active, return_exceptions=True)
 
 
-def install(http: Starlette, config: Path) -> None:
+def install(http: Starlette, config: Path) -> str:
     settings = Jobs.model_validate_json(config.read_bytes())
     original = http.router.lifespan_context
 
@@ -135,3 +135,4 @@ def install(http: Starlette, config: Path) -> None:
             yield state or {}
 
     http.router.lifespan_context = lifespan
+    return settings.timezone

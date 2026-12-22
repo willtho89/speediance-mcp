@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 from ..models import JsonObject
 from ..server import Tool
 from ..tools import account, calendar, coaching, exercises, memory_tools, offmachine, sessions, workouts
 from ..tools._common import parse_month
 from ..tools.context import App
+from .activity import completed
 
 
 def _only(row: Mapping[str, object], *fields: str) -> JsonObject:
@@ -22,15 +25,14 @@ def check_connection(app: App) -> JsonObject:
 
 def get_calendar(app: App, month: str) -> JsonObject:
     """List completed sessions and IDs for YYYY-MM. For reservations use get_planned_workouts."""
-    result = sessions.get_calendar(app, month)
-    days = []
-    for day in result["days"]:
-        plans = [_only(p, "trainingId", "title", "type", "trainingTime", "totalCapacity")
-                 for p in day.get("trainingPlanList") or []
-                 if isinstance(p, dict) and calendar.completed_session(p)]
-        if plans:
-            days.append({"date": day["date"], "trainingPlanList": plans})
-    return {**_only(result, "month", "displayUnit"), "days": days}
+    month, first, last = parse_month(month)
+    zone = ZoneInfo(app.coach_timezone)
+    confirmed, _ = completed(app.api, date.fromisoformat(first), date.fromisoformat(last), zone, datetime.now(zone))
+    days: dict[str, list[JsonObject]] = {}
+    for day, row in confirmed.values():
+        days.setdefault(str(day), []).append(_only(row, "trainingId", "title", "type", "trainingTime", "totalCapacity"))
+    return {"month": month, "displayUnit": app.api.unit,
+            "days": [{"date": day, "trainingPlanList": days[day]} for day in sorted(days)]}
 
 
 def get_session_detail(app: App, training_id: int) -> JsonObject:

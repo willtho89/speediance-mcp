@@ -49,7 +49,7 @@ def endpoint(app: App, public_url: str, jobs: Path | None = None) -> ASGIApp:
         if not sys.platform.startswith("linux"):
             raise ValueError("Local job sockets require Linux.")
         from .sockets import install
-        install(http, jobs.resolve(strict=True))
+        app.coach_timezone = install(http, jobs.resolve(strict=True))
 
     async def dispatch(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "lifespan":
