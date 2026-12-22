@@ -75,6 +75,7 @@ def completed(
 ) -> tuple[dict[int, tuple[date, JsonObject]], bool]:
     """Merge a day or month by training ID. A conflict excludes only that ID."""
     sessions: dict[int, tuple[date, JsonObject]] = {}
+    calendar_rows: dict[int, JsonObject] = {}
     rejected: set[int] = set()
     uncertain = False
 
@@ -91,13 +92,19 @@ def completed(
         try:
             if ident in rejected:
                 raise ValueError
+            if not from_history:
+                calendar_rows[ident] = row
+            elif ident in calendar_rows and positive_id(row.get("type")) == 5:
+                if not calendar.custom_entry(calendar_rows[ident]):
+                    raise ValueError
             start, end = session_times(row, zone, now, day=day)
             if ident in sessions:
                 previous_day, other = sessions[ident]
                 other_start, other_end = session_times(other, zone, now)
                 if (previous_day != day or (start and other_start and start.isoformat() != other_start.isoformat())
                         or (end and other_end and end.isoformat() != other_end.isoformat())
-                        or any(k in row and k in other and str(row[k]) != str(other[k]) for k in ("title", "trainingTime"))):
+                        or any(k in row and k in other and str(row[k]) != str(other[k])
+                               for k in ("title", "trainingTime", "templateId"))):
                     raise ValueError
                 # A start and end from different feeds must also form one valid interval.
                 row = {**other, **row}

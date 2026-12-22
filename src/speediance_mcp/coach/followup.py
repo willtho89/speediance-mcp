@@ -29,6 +29,7 @@ class Source(NamedTuple):
     start: str
     end: str
     duration: int
+    template_id: int | None
 
 
 def finished(records: list[tuple[datetime, JsonObject]], settings: Jobs, now: datetime) -> Source | None:
@@ -43,7 +44,10 @@ def finished(records: list[tuple[datetime, JsonObject]], settings: Jobs, now: da
         start, end = session_times(row, ZoneInfo(settings.timezone), now)
         if not (ident and duration and start and end):
             raise ValueError("Incomplete source session.")
-        candidates.append(Source(start.date(), ident, row["title"], start.isoformat(), end.isoformat(), duration))
+        template_id = positive_id(row.get("templateId"))
+        if "templateId" in row and template_id is None:
+            return None
+        candidates.append(Source(start.date(), ident, row["title"], start.isoformat(), end.isoformat(), duration, template_id))
     if len({s.ident for s in candidates}) != len(candidates):
         raise ValueError("Ambiguous source history.")
     return max(candidates, default=None)
@@ -194,7 +198,9 @@ def run(app: App, now: datetime, settings: Jobs, state: JsonObject, save: Callab
                         return True
                     for row in matching:
                         start, end = session_times(row, zone, now, day=day)
-                        if (not calendar.completed_session(row)
+                        if (not calendar.completed_session(row) or not calendar.custom_entry(row)
+                                or ("templateId" in row and (not positive_id(row["templateId"])
+                                    or (source.template_id and positive_id(row["templateId"]) != source.template_id)))
                                 or (start and start.isoformat() != source.start)
                                 or (end and end.isoformat() != source.end)
                                 or ("trainingTime" in row and positive_id(row["trainingTime"]) != source.duration)

@@ -134,6 +134,12 @@ def booked_course(entry: JsonObject) -> tuple[int, int] | None:
     return None
 
 
+def custom_entry(entry: JsonObject) -> bool:
+    """Calendar type 3 denotes a custom workout. Older records can omit the type."""
+    return (positive_id(entry.get("type", 3)) == 3
+            and not any(_has_calendar_id(entry, field) for field in ("courseId", "courseReservationId")))
+
+
 def _confirmed_booking(app: App, date: str, row: TemplateRow) -> bool:
     """Require the same ID and code after a change, and an explicit, unique calendar day."""
     ident, code = template_pair(row)
@@ -153,8 +159,7 @@ def _confirmed_booking(app: App, date: str, row: TemplateRow) -> bool:
                 raise SpeedianceError("A course and template share a calendar code.")
             continue
         if (key is None or not valid_code(value) or value != value.strip() or not value.isprintable()
-                or str(entry.get("type", 3)) != "3"
-                or any(_has_calendar_id(entry, field) for field in ("courseId", "courseReservationId"))):
+                or not custom_entry(entry)):
             raise SpeedianceError("Invalid or conflicting calendar identity.")
         if key == ident or value in (code, str(ident)) or (key is not None and str(key) == code):
             if found is not None or (key, value) != (ident, code):

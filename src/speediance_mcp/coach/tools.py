@@ -72,15 +72,14 @@ def get_planned_workouts(app: App, month: str) -> JsonObject:
             planned.append(item)
             if calendar.reservation_flag(plan.get("isFinish", False)):
                 continue
-            kind, code = plan.get("type"), plan.get("code")
+            code = plan.get("code")
             booking = calendar.booked_course(plan)
             if booking:
                 course, kind = booking
                 item.update(courseId=course, type=kind, openWith={"tool": "get_planned_session",
                                                                "course_id": course, "type": kind})
-            elif (("type" not in plan or (type(kind) is int and kind == 3))
-                  and not any(calendar._has_calendar_id(plan, key) for key in ("courseId", "courseReservationId"))
-                  and positive_id(plan.get("templateId")) and valid_code(code) and code == code.strip() and code.isprintable()):
+            elif (calendar.custom_entry(plan) and positive_id(plan.get("templateId")) and valid_code(code)
+                  and code == code.strip() and code.isprintable()):
                 if inventory is None:
                     inventory = {template_pair(row) for row in template_rows(app)}
                 if (positive_id(plan["templateId"]), code) in inventory:
