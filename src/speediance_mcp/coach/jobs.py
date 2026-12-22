@@ -7,7 +7,7 @@ import logging
 import os
 import sys
 import tempfile
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -50,17 +50,26 @@ def run(app: App, settings: Jobs, role: str, *args: str) -> str:
         if role == "followup":
             journal = settings.state / "followup.json"
             try:
-                state = json.loads(journal.read_bytes()) if journal.exists() else {}
-                if journal.exists() and (not state.get("day") or not state.get("status")):
-                    raise ValueError("Invalid progress journal.")
-                if state.get("status") in ("creating", "created", "booking"):
-                    state["status"] = "review"
-                    save(journal, state)
+                try:
+                    state = json.loads(journal.read_bytes())
+                except FileNotFoundError:
+                    state = {}
+                else:
+                    if (not isinstance(state, dict) or state.get("status") not in (
+                            "creating", "created", "booking", "booked", "occupied", "review")
+                            or "day" not in state
+                            or any(date.fromisoformat(state[key]).isoformat() != state[key]
+                                   for key in ("day", "target", "write_through") if key in state)):
+                        raise ValueError("Invalid progress journal.")
+                def persist(entry: JsonObject) -> None:
+                    save(journal, entry)
+
+                if followup.write_blocked(state, persist):
                     messages.append(settings.messages.interrupted)
                 else:
                     app.api.profile()
                     with app.api.client.pin_template_scope():
-                        messages.append(followup.run(app, today, settings, state, lambda entry: save(journal, entry)))
+                        messages.append(followup.run(app, today, settings, state, persist))
             except Exception as exc:
                 print("followup", type(exc).__name__, file=sys.stderr)
                 failed = True

@@ -3,34 +3,59 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterator
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
+
+from mcp.server.mcpserver.exceptions import ToolError
 
 from ..models import JsonObject
 from ..speediance.api import SpeedianceAPI
-from ..tools import workouts
-from ..tools._common import is_health_import
-from ..tools._template_identity import positive_id, select_template, template_pair
+from ..speediance.client import SpeedianceError
+from ..tools import calendar, workouts
+from ..tools._template_identity import TemplateRow, positive_id, template_pair, template_rows
 from ..tools.context import App
 from .settings import Jobs
-from .tools import schedule_workout
 
 DAY = timedelta(days=1)
 
 
-def finished(api: SpeedianceAPI, today: date, settings: Jobs) -> tuple[date, int] | None:
-    first = today - DAY
-    candidates = []
-    for row in api.history(str(first), str(today)):
-        ident = positive_id(row.get("trainingId"))
-        if (not ident or is_health_import(row) or str(row.get("type")) != "5"
-                or row.get("title") not in settings.schedule.values()
-                or int(row.get("trainingTime") or 0) <= 0 or not row.get("endTime")):
+def _session_start(row: JsonObject, zone: ZoneInfo) -> datetime:
+    value = row.get("startTime")
+    if not isinstance(value, str) or len(value) <= 10:
+        raise ValueError("Missing session timestamp.")
+    start = datetime.fromisoformat(value)
+    return start.astimezone(zone) if start.tzinfo else start
+
+
+def _history(api: SpeedianceAPI, first: date, last: date, zone: ZoneInfo) -> Iterator[tuple[datetime, JsonObject]]:
+    # A timestamp with an offset can fall on a different local date than the feed's date filter.
+    for row in api.history(str(first - DAY), str(last + DAY), require_list=True):
+        if "belongUserHealth" in row and calendar.reservation_flag(row["belongUserHealth"]):
             continue
-        start, end = (datetime.fromisoformat(row[k]) for k in ("startTime", "endTime"))
-        day = (start.astimezone(ZoneInfo(settings.timezone)) if start.tzinfo else start).date()
-        if end > start and first <= day <= today:
-            candidates.append((day, ident))
+        start = _session_start(row, zone)
+        if first <= start.date() <= last:
+            yield start, row
+
+
+def finished(records: list[tuple[datetime, JsonObject]], settings: Jobs) -> tuple[date, int] | None:
+    candidates = []
+    for start, row in records:
+        ident = positive_id(row.get("trainingId"))
+        if str(row.get("type")) != "5" or row.get("title") not in settings.schedule.values():
+            continue
+        duration, end_text = positive_id(row.get("trainingTime")), row.get("endTime")
+        if not (ident and duration and isinstance(end_text, str) and len(end_text) > 10):
+            raise ValueError("Incomplete source session.")
+        end = datetime.fromisoformat(end_text)
+        if (end.tzinfo is None) != (start.tzinfo is None):
+            raise ValueError("Inconsistent source session timestamps.")
+        if end.tzinfo is not None:
+            elapsed = end.astimezone(UTC) - start.astimezone(UTC)
+        else:
+            elapsed = end - start
+        if elapsed <= timedelta(0):
+            raise ValueError("Inconsistent source session timestamps.")
+        candidates.append((start.date(), ident))
     return max(candidates, default=None)
 
 
@@ -40,31 +65,40 @@ def entries(api: SpeedianceAPI, day: date, last: date) -> Iterator[tuple[date, l
         month = day.strftime("%Y-%m")
         if month not in months:
             months[month] = api.calendar(month, require_list=True)
-        plans = [row.get("trainingPlanList") for row in months[month] if row.get("date") == str(day)]
-        if len(plans) != 1 or not isinstance(plans[0], list) or not all(isinstance(p, dict) for p in plans[0]):
+        matches = [row for row in months[month] if row.get("date") == str(day)]
+        if len(matches) != 1:
             raise ValueError("Incomplete calendar.")
-        yield day, plans[0]
+        row = matches[0]
+        plans = row.get("trainingPlanList")
+        if not isinstance(plans, list) or not all(isinstance(p, dict) for p in plans):
+            raise ValueError("Incomplete calendar.")
+        if "isReservationDay" in row and calendar.reservation_flag(row["isReservationDay"]) and not plans:
+            raise ValueError("Calendar day indicates a reservation but gives no plans.")
+        yield day, plans
         day += DAY
 
 
-def template_code(rows: list[JsonObject], name: str) -> str | None:
-    candidates = [r for r in rows if r.get("name") == name]
-    if len(candidates) != 1 or candidates[0].get("isDeprecated") in (True, "1", "true"):
+def _named_pair(rows: list[TemplateRow], name: str) -> tuple[int, str] | None:
+    candidates = [r for r in rows if (r["name"] or "").strip().casefold() == name.strip().casefold()]
+    if len(candidates) != 1 or candidates[0]["name"] != name:
         return None
-    code = candidates[0].get("code")
-    return code if isinstance(code, str) and re.fullmatch("[a-fA-F0-9]{24}", code) else None
+    row = candidates[0]
+    if "isDeprecated" in row:
+        value = row["isDeprecated"]
+        if type(value) not in (int, bool, str) or value not in (False, "0", "false"):
+            return None
+    return template_pair(row) if re.fullmatch("[a-fA-F0-9]{24}", row["code"]) else None
 
 
-def derive_plan(app: App, settings: Jobs, rows: list[JsonObject]) -> list[JsonObject] | None:
+def derive_plan(app: App, settings: Jobs, rows: list[TemplateRow]) -> list[JsonObject] | None:
     rule = settings.derive
     if rule is None or app.api.unit != rule.unit:
         return None
-    code = template_code(rows, settings.schedule[rule.source])
-    if not code:
+    pair = _named_pair(rows, settings.schedule[rule.source])
+    if not pair:
         return None
-    row = select_template(app, code)
-    workout = workouts.get_workout(app, code)
-    if (positive_id(workout["id"]), workout["code"]) != template_pair(row):
+    workout = workouts.get_workout(app, pair[1])
+    if (positive_id(workout["id"]), workout["code"]) != pair:
         return None
     original = workout["exercises"]
     if [(e["groupId"], len(e["sets"])) for e in original] != rule.expected:
@@ -86,76 +120,138 @@ def derive_plan(app: App, settings: Jobs, rows: list[JsonObject]) -> list[JsonOb
     return plan
 
 
+class _Occupied(Exception):
+    pass
+
+
+def write_blocked(state: JsonObject, save: Callable[[JsonObject], None]) -> bool:
+    """Keep the outstanding write independent of the current progress status."""
+    if state.get("pending_write") is not None:
+        return True
+    status = state.get("status")
+    if status in ("creating", "booking") or ("pending_write" not in state and (
+            status in ("created", "review") or state.get("copy_uncertain"))):
+        # Older review records did not distinguish an unconfirmed POST from a read-only stop.
+        operation = {"creating": "create", "created": "create", "booking": "book"}.get(str(status), "legacy")
+        state["pending_write"] = {"operation": operation, "day": state["day"], "target": state.get("target")}
+        state["write_through"] = state.get("target") or str(date.fromisoformat(state["day"]) + 7 * DAY)
+        if operation == "create" or state.get("copy_uncertain"):
+            state["copy_seen"] = True
+        save(state)
+        return True
+    return False
+
+
 def run(app: App, today: date, settings: Jobs, state: JsonObject, save: Callable[[JsonObject], None]) -> str:
     messages = settings.messages
+    if write_blocked(state, save):
+        return ""
 
     def mark(status: str, message: str = "") -> str:
+        state.setdefault("pending_write", None)
         state["status"] = status
         save(state)
         return message
 
-    source = finished(app.api, today, settings)
+    zone = ZoneInfo(settings.timezone)
+    try:
+        history = list(_history(app.api, today - DAY, today, zone))
+        source = finished(history, settings)
+    except (SpeedianceError, ValueError, OverflowError):
+        return ""
     if not source or state.get("day", "") >= str(source[0]):
         return ""
     day, ident = source
     target = day + DAY
     while target.weekday() not in settings.schedule:
         target += DAY
+    if state.get("write_through", "") >= str(target):
+        return ""
     name = settings.schedule[target.weekday()]
     state.update(day=str(day), target=str(target))
 
+    def begin_write(operation: str, status: str, **identity: int | str) -> None:
+        state["write_through"] = str(target)
+        state["pending_write"] = {"operation": operation, "day": str(day), "target": str(target),
+                                  "name": name, **identity}
+        mark(status)
+
     def occupied() -> bool:
-        for when, plans in entries(app.api, day + DAY, target):
-            if (when == target and plans) or any(p.get("isFinish") not in (1, "1") for p in plans):
+        try:
+            for when, plans in entries(app.api, day + DAY, target):
+                if (when == target and plans) or any(not calendar.reservation_flag(p.get("isFinish")) for p in plans):
+                    return True
+            last = min(today, target)
+            if day < last and next(_history(app.api, day + DAY, last, zone), None) is not None:
                 return True
+        except (SpeedianceError, ValueError, OverflowError):
+            return True
         return False
 
     _, completed = next(entries(app.api, day, day))
     if any(str(p.get("trainingId")) == str(ident) and p.get("isFinish") not in (1, "1") for p in completed):
         return ""
-    if occupied():
+    if any(day < start.date() <= target for start, _ in history) or occupied():
         return mark("occupied")
     if workouts._fact_guard(app) or any(row.get("mark") == "avoided" for row in app.memory.marks().values()):
         return mark("review", messages.constraints)
-    rows = app.api.templates(require_list=True)
-    code = template_code(rows, name)
+    rows = template_rows(app, for_creation=True)
+    pair = _named_pair(rows, name)
     rule = settings.derive
+    review_template = messages.template.format(name=name)
     if rule and target.weekday() == rule.target:
-        if state.get("copy_uncertain"):
-            return mark("review", messages.template.format(name=name))
-        names = [name.casefold(), *(a.casefold() for a in rule.aliases)]
-        if not code and not state.get("copy_seen") and not any(
-                n in (r.get("name") or "").casefold() for r in rows for n in names):
+        names = [name.strip().casefold(), *(a.strip().casefold() for a in rule.aliases)]
+
+        def conflicts(inventory: list[TemplateRow]) -> bool:
+            return any(not (r["name"] or "").strip() or any(n in (r["name"] or "").casefold() for n in names)
+                       for r in inventory)
+
+        def before_create(baseline: list[TemplateRow]) -> None:
+            if conflicts(baseline):
+                raise ToolError("The target name or an alias is no longer absent from the template list.")
+            if occupied():
+                raise _Occupied
+            state["copy_seen"] = True
+            begin_write("create", "creating")
+
+        if pair is None and name == name.strip() and not state.get("copy_seen") and not conflicts(rows):
             plan = derive_plan(app, settings, rows)
             if plan:
-                if occupied():
-                    return mark("occupied")
-                state.update(copy_seen=True, copy_uncertain=True)
-                mark("creating")
                 try:
-                    created = workouts.create_workout(app, name, plan)
+                    created = workouts._create_workout(app, name, plan, before_write=before_create)
                     if created.get("verified") is True and created.get("name") == name:
-                        fresh = template_code(app.api.templates(require_list=True), name)
-                        if fresh and fresh == created.get("code"):
-                            code = fresh
+                        fresh = _named_pair(template_rows(app, for_creation=True), name)
+                        if fresh == (positive_id(created.get("id")), created.get("code")):
+                            pair = fresh
+                except _Occupied:
+                    return mark("occupied")
                 except Exception:
-                    code = None
-                if code:
-                    state["copy_uncertain"] = False
+                    return mark("review", review_template)
+                if pair:
+                    state["pending_write"] = None
                     mark("created")
-        if code:
+        if pair:
             state["copy_seen"] = True
-    if not code:
-        return mark("review", messages.template.format(name=name))
-    if occupied():
-        return mark("occupied")
-    if select_template(app, code)["name"] != name:
-        return mark("review", messages.template.format(name=name))
-    mark("booking")
+    if not pair:
+        return mark("review", review_template)
+    expected = pair
+    code = expected[1]
+
+    def before_booking(inventory: list[TemplateRow]) -> None:
+        if _named_pair(inventory, name) != expected or any(not (r["name"] or "").strip() for r in inventory):
+            raise ToolError("The scheduled template name or identity changed.")
+        if occupied():
+            raise _Occupied
+        begin_write("book", "booking", id=expected[0], code=code)
+
     try:
-        result = schedule_workout(app, str(target), code)
+        result = calendar._reserve_template(app, str(target), code, True, before_write=before_booking)
+    except _Occupied:
+        return mark("occupied")
     except Exception:
-        result = {}
-    if result.get("verified") is True and result.get("date") == str(target) and result.get("code") == code:
+        return mark("review", messages.unconfirmed.format(date=target) if state.get("pending_write") is not None
+                    else review_template)
+    if result.get("date") == str(target) and result.get("code") == code:
+        state["pending_write"] = None
         return mark("booked", messages.booked.format(name=name, date=target))
     return mark("review", messages.unconfirmed.format(date=target))

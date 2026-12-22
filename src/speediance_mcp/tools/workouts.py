@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Annotated
 
 from mcp.server.mcpserver.exceptions import ToolError
@@ -352,7 +353,6 @@ def _clean_name(name: object) -> str:
     return name
 
 
-@pin_template_scope
 def create_workout(app: App, name: str, exercises: list[JsonObject]) -> JsonObject:
     """Create a custom workout template. `exercises` is an ordered list of
     {"name": "..." or "group_id": N, "sets": [...], "rest_seconds": 60}. Sets by movement kind:
@@ -371,12 +371,22 @@ def create_workout(app: App, name: str, exercises: list[JsonObject]) -> JsonObje
     stored something different — tell the user. Never program a ⊘avoided movement unless asked by name.
     The reply carries the user's hardConstraints and legacyUnreviewed facts when there are any.
     Re-check these against the workout before telling the user it's done."""
+    return _create_workout(app, name, exercises)
+
+
+@pin_template_scope
+def _create_workout(
+    app: App, name: str, exercises: list[JsonObject], *,
+    before_write: Callable[[list[TemplateRow]], None] | None = None,
+) -> JsonObject:
     name = _clean_name(name)
     specs = _resolve_specs(app, exercises)
     avoided = _avoided_flags(app, specs)
     body = build_template(name, specs, unit=app.api.unit, device_type=app.api.device_type)
     baseline = template_rows(app, for_creation=True)
     before_ids, before_codes = {int(r["id"]) for r in baseline}, {r["code"] for r in baseline}
+    if before_write is not None:
+        before_write(baseline)
     try:
         receipt = app.api.save_template(body)
     except Rejected as exc:

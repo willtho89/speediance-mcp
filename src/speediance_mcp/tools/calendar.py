@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import date as calendar_date
 from typing import Annotated
 
@@ -17,6 +18,7 @@ from ._template_identity import (
     positive_id,
     select_template,
     template_pair,
+    template_rows,
     template_write_error,
     valid_code,
 )
@@ -135,9 +137,17 @@ def _confirmed_booking(app: App, date: str, row: TemplateRow) -> bool:
 
 
 @pin_template_scope
-def _reserve_template(app: App, date: str, code: str | int, add: bool) -> JsonObject:
+def _reserve_template(
+    app: App, date: str, code: str | int, add: bool, *,
+    before_write: Callable[[list[TemplateRow]], None] | None = None,
+) -> JsonObject:
     date = parse_date(date)
-    row = select_template(app, code)
+    if before_write is None:
+        row = select_template(app, code)
+    else:
+        rows = template_rows(app, for_creation=True)
+        row = select_template(app, code, rows=rows)
+        before_write(rows)
     try:
         receipt = app.api.reserve(date, row["code"], int(add))
     except SpeedianceError as exc:

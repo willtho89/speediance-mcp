@@ -6,7 +6,7 @@ import json
 import sys
 import unittest
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime
 from unittest.mock import patch
 
 from mcp.server.mcpserver.exceptions import ToolError
@@ -130,6 +130,137 @@ class TestJobs(unittest.TestCase):
     def settings(self, home):
         return Jobs(sockets=home, state=home, timezone="UTC", schedule={0: "Pull Day", 1: "Example"})
 
+    def followup_fixture(self, *, derive=False):
+        from speediance_mcp.coach.settings import Derive
+
+        store = TemplateStore()
+        store.details["a" * 24]["actionLibraryList"][0].update(sportMode="1,1", selectCompletionMethod="1,1")
+        app, fake = setup(self, store.routes())
+        settings = self.settings(app.home)
+        today = date(2026, 9, 1)
+        history = [dict(fx.HISTORY[0], startTime="2026-08-31T11:00", endTime="2026-08-31T12:00")]
+        fake.routes["GET", fx.HISTORY_PATH] = lambda req: history
+        calendar = {"2026-08-31": [], "2026-09-01": [], "2026-09-07": [], "2026-09-08": []}
+        fake.routes["GET", MONTH_PATH] = lambda req: [
+            {"date": day, "trainingPlanList": plans}
+            for day, plans in calendar.items() if day.startswith(req.url.params["date"])
+        ]
+        if derive:
+            settings.derive = Derive(source=0, target=1, unit="lb", aliases=["Legacy Example"],
+                                     expected=[(321, 2)], desired=[(321, 3)])
+        else:
+            store.rows.append({"id": 9100, "code": "b" * 24, "name": "Example"})
+
+        def reserve(req):
+            row = next(r for r in store.rows if r["name"] == "Example")
+            day = json.loads(req.content)["thatDay"]
+            calendar[day] = [{"templateId": row["id"], "code": row["code"], "isReservation": True}]
+            return True
+
+        fake.routes["POST", fx.RESERVE_PATH] = reserve
+        return app, fake, settings, today, history, store
+
+    def assert_no_posts(self, fake):
+        self.assertEqual([r.url.path for r in fake.requests if r.method == "POST"], [])
+
+    def test_today_history_with_an_unrelated_title_blocks_both_writes(self):
+        for derive in (False, True):
+            with self.subTest(derive=derive):
+                app, fake, settings, today, history, _ = self.followup_fixture(derive=derive)
+                settings.timezone = "Europe/Berlin"
+                history.append(dict(history[0], trainingId=5010, title="Other Custom Workout",
+                                    startTime="2026-08-31T22:15:00+00:00", endTime="2026-08-31T23:00:00+00:00"))
+                self.assertEqual(followup.run(app, today, settings, {}, lambda _: None), "")
+                self.assert_no_posts(fake)
+
+    def test_ambiguous_today_history_blocks_both_writes(self):
+        for malformed in (None, "unknown", {"title": "Other Custom Workout"}, {"startTime": "not a date"}):
+            with self.subTest(malformed=malformed):
+                app, fake, settings, today, history, _ = self.followup_fixture(derive=True)
+                history.append(malformed)
+                followup.run(app, today, settings, {}, lambda _: None)
+                self.assert_no_posts(fake)
+
+    def test_calendar_reservation_day_without_plans_is_not_clear(self):
+        app, fake, settings, today, _, _ = self.followup_fixture(derive=True)
+        calendar = fake.routes["GET", MONTH_PATH]
+
+        def inconsistent_calendar(req):
+            return [dict(row, isReservationDay=True) if row["date"] == str(today) else row
+                    for row in calendar(req)]
+
+        fake.routes["GET", MONTH_PATH] = inconsistent_calendar
+        followup.run(app, today, settings, {}, lambda _: None)
+        self.assert_no_posts(fake)
+
+    def test_fresh_history_is_checked_at_both_write_boundaries(self):
+        for derive in (False, True):
+            with self.subTest(derive=derive):
+                app, fake, settings, today, history, store = self.followup_fixture(derive=derive)
+
+                def templates(req, history=history, store=store):
+                    history.append(dict(history[0], trainingId=5010, title="Other Custom Workout",
+                                        startTime="2026-09-01T10:00", endTime="2026-09-01T11:00"))
+                    return store.rows
+
+                fake.routes["GET", fx.TEMPLATES_PATH] = templates
+                followup.run(app, today, settings, {}, lambda _: None)
+                self.assert_no_posts(fake)
+
+    def test_clear_day_with_stable_inventory_allows_one_creation_and_booking(self):
+        app, fake, settings, today, _, _ = self.followup_fixture(derive=True)
+        state = {}
+        self.assertIn("Booked", followup.run(app, today, settings, state, lambda _: None))
+        self.assertEqual(state["status"], "booked")
+        self.assertIsNone(state["pending_write"])
+        self.assertEqual(followup.run(app, today, settings, state, lambda _: None), "")
+        self.assertEqual([r.url.path for r in fake.requests if r.method == "POST"],
+                         [fx.SAVE_TEMPLATE_PATH, fx.RESERVE_PATH])
+
+    def test_create_baseline_still_requires_target_and_alias_absence(self):
+        for competing in ("Example", "New LEGACY EXAMPLE template"):
+            with self.subTest(competing=competing):
+                app, fake, settings, today, _, store = self.followup_fixture(derive=True)
+                calls = 0
+
+                def templates(req, store=store, competing=competing):
+                    nonlocal calls
+                    calls += 1
+                    # Initial inventory, source detail selection, then create's baseline.
+                    if calls == 3:
+                        store.rows.append({"id": 9100, "code": "b" * 24, "name": competing})
+                    return store.rows
+
+                fake.routes["GET", fx.TEMPLATES_PATH] = templates
+                followup.run(app, today, settings, {}, lambda _: None)
+                self.assertGreaterEqual(calls, 3)
+                self.assert_no_posts(fake)
+
+    def test_booking_uses_same_active_unique_template_at_final_read(self):
+        for change in ("duplicate", "case variant", "disabled", "unknown flag", "different ID", "different code"):
+            with self.subTest(change=change):
+                app, fake, settings, today, _, store = self.followup_fixture()
+                calls = 0
+
+                def inventory(req, change=change, store=store):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 2:
+                        if change in ("duplicate", "case variant"):
+                            store.rows.append({"id": 9200, "code": "c" * 24,
+                                               "name": "Example" if change == "duplicate" else " example "})
+                        else:
+                            field, value = {"disabled": ("isDeprecated", "true"),
+                                            "unknown flag": ("isDeprecated", "unknown"),
+                                            "different ID": ("id", 9200), "different code": ("code", "c" * 24)}[change]
+                            store.rows[-1][field] = value
+                    return store.rows
+
+                fake.routes["GET", fx.TEMPLATES_PATH] = inventory
+                followup.run(app, today, settings, {}, lambda _: None)
+                self.assertGreaterEqual(calls, 2)
+                self.assert_no_posts(fake)
+
     def test_fixed_requests(self):
         from speediance_mcp.coach.sockets import arguments
         today = date(2026, 9, 1)
@@ -141,12 +272,59 @@ class TestJobs(unittest.TestCase):
 
     def test_restart_after_interrupted_write(self):
         from speediance_mcp.coach.jobs import run, save
-        app, fake = setup(self)
-        path = app.home / "followup.json"
-        save(path, {"day": DATE, "status": "booking"})
-        self.assertIn("Interrupted", run(app, self.settings(app.home), "followup"))
-        self.assertEqual(json.loads(path.read_bytes())["status"], "review")
-        self.assertFalse([r for r in fake.requests if r.method != "GET"])
+
+        for status in ("booking", "creating", "created", "review"):
+            with self.subTest(status=status):
+                app, fake, settings, today, _, _ = self.followup_fixture()
+                path = app.home / "followup.json"
+                save(path, {"day": "2026-08-24", "target": "2026-08-25", "status": status})
+                with patch("speediance_mcp.coach.jobs.datetime") as clock:
+                    clock.now.return_value = datetime.combine(today, datetime.min.time())
+                    run(app, settings, "followup")
+                    original = path.read_bytes()
+                    for _ in range(3):
+                        run(app, settings, "followup")
+                        self.assertEqual(path.read_bytes(), original)
+                self.assert_no_posts(fake)
+
+    def test_unconfirmed_write_blocks_newer_training_until_local_resolution(self):
+        from speediance_mcp.coach.jobs import run, save
+
+        for derive in (False, True):
+            with self.subTest(derive=derive):
+                app, fake, settings, today, history, store = self.followup_fixture(derive=derive)
+                endpoint = fx.SAVE_TEMPLATE_PATH if derive else fx.RESERVE_PATH
+                original_route = fake.routes["POST", endpoint]
+                path = app.home / "followup.json"
+                fake.routes["POST", endpoint] = True  # Acknowledgement without matching read-back.
+                with patch("speediance_mcp.coach.jobs.datetime") as clock:
+                    clock.now.return_value = datetime.combine(today, datetime.min.time())
+                    run(app, settings, "followup")
+                    self.assertEqual([r.url.path for r in fake.requests if r.method == "POST"], [endpoint])
+                    unresolved = path.read_bytes()
+                    fake.routes["POST", endpoint] = original_route
+                    if derive:
+                        store.rows.append({"id": 9100, "code": "b" * 24, "name": "Example"})
+                    clock.now.return_value = datetime(2026, 9, 8)
+                    history.append(dict(history[0], trainingId=5010,
+                                        startTime="2026-09-07T11:00", endTime="2026-09-07T12:00"))
+                    for _ in range(3):
+                        fake.requests.clear()
+                        run(app, settings, "followup")
+                        self.assert_no_posts(fake)
+                        self.assertEqual(path.read_bytes(), unresolved)
+                    state = json.loads(unresolved)
+                    self.assertEqual(state["pending_write"]["operation"], "create" if derive else "book")
+                    save(path, {**state, "pending_write": None, "status": "review"})
+                    # The reviewed source is already consumed, even if it is still today's candidate.
+                    clock.now.return_value = datetime.combine(today, datetime.min.time())
+                    run(app, settings, "followup")
+                    self.assert_no_posts(fake)
+                    clock.now.return_value = datetime(2026, 9, 8)
+                    self.assertIn("Booked", run(app, settings, "followup"))
+                    written, = fake.calls("POST", fx.RESERVE_PATH)
+                    self.assertEqual(json.loads(written.content)["thatDay"], "2026-09-08")
+                    self.assertFalse(fake.calls("POST", fx.SAVE_TEMPLATE_PATH))
 
     def test_one_attempt_on_expired_booking(self):
         app, fake = setup(self, creds=replace(CREDS, password="synthetic"))

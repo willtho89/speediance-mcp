@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from functools import wraps
-from typing import Annotated, Protocol, TypedDict, TypeGuard
+from typing import Annotated, NotRequired, Protocol, TypedDict, TypeGuard
 
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
@@ -26,6 +26,7 @@ class TemplateRow(TypedDict):
     code: str
     name: str | None
     actionNum: object
+    isDeprecated: NotRequired[object]
 
 
 class TemplateOperation[**P, R](Protocol):
@@ -83,8 +84,11 @@ def template_rows(app: App, *, for_creation: bool = False) -> list[TemplateRow]:
         if (not isinstance(raw_id, (int, str)) or positive_id(raw_id) is None or not valid_code(code)
                 or not matching_device(row, app.api.device_type) or (for_creation and not isinstance(name, str))):
             raise ToolError(f"Speediance returned an invalid workout template list. {REFRESH_TEMPLATES}")
-        inventory.append({"id": raw_id, "code": code, "name": name if isinstance(name, str) else None,
-                          "actionNum": row.get("actionNum")})
+        record: TemplateRow = {"id": raw_id, "code": code, "name": name if isinstance(name, str) else None,
+                               "actionNum": row.get("actionNum")}
+        if "isDeprecated" in row:
+            record["isDeprecated"] = row["isDeprecated"]
+        inventory.append(record)
     if app.coach:
         owners: dict[str, int] = {}
         for record in inventory:
