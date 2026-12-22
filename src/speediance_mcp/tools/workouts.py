@@ -151,8 +151,9 @@ def get_planned_session(app: App, course_id: Annotated[int, Field(strict=True, g
     official course, 4 for AI); see get_calendar's openWith. The AI payload is not live-verified.
     This does not book the course or read completed sets; for templates use get_workout.
     """
+    bookings = "get_planned_workouts" if app.coach else "get_calendar"
     if course_id.__class__ is not int or course_id <= 0:
-        raise ToolError("course_id must be a positive integer from browse_programs or get_calendar.")
+        raise ToolError(f"course_id must be a positive integer from browse_programs or {bookings}.")
     if type is not None and (type.__class__ is not int or type not in PLAN_CALENDAR_TYPES):
         raise ToolError("type must be a calendar type: 1, 2 or 4, or omit it for the official catalog.")
     try:
@@ -162,7 +163,7 @@ def get_planned_session(app: App, course_id: Annotated[int, Field(strict=True, g
             plan_type, detail = app.api.calendar_course_plan(course_id, type)
     except PlanNotFound:
         if type is not None:
-            raise ToolError(f"Plan {course_id} is unavailable. Use the courseId and type from get_calendar. "
+            raise ToolError(f"Plan {course_id} is unavailable. Use the courseId and type from {bookings}. "
                             "AI plans may require an active Speediance subscription.") from None
         raise ToolError(f"Official course {course_id} is unavailable. Use browse_programs to find its "
                         "current courseId by title or stable courseCode.") from None

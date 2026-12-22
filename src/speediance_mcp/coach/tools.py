@@ -3,12 +3,17 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import UTC, date, datetime
+from typing import Annotated
 from zoneinfo import ZoneInfo
+
+from pydantic import Field
 
 from ..models import JsonObject
 from ..server import Tool
+from ..speediance.api import PLAN_CALENDAR_TYPES
 from ..tools import account, calendar, coaching, exercises, memory_tools, offmachine, sessions, workouts
 from ..tools._common import parse_month
+from ..tools._template_identity import positive_id, valid_code
 from ..tools.context import App
 from .activity import completed
 
@@ -56,14 +61,35 @@ def get_exercise_history(app: App, exercise: str = "", groupId: int = 0, limit: 
 
 
 def get_planned_workouts(app: App, month: str) -> JsonObject:
-    """List workout reservations for YYYY-MM without importing health data."""
+    """List reservations for YYYY-MM. Use openWith to read a course, AI plan or custom workout."""
     month, _, _ = parse_month(month)
     planned = []
     for day in calendar.checked_month(app.api, month).values():
         for plan in day["trainingPlanList"]:
-            if "isReservation" in plan and calendar.reservation_flag(plan["isReservation"]):
-                planned.append({"date": day["date"], **_only(plan, "code", "templateId", "title")})
+            if not calendar.reservation_flag(plan.get("isReservation", False)):
+                continue
+            item = {"date": day["date"], **_only(plan, "code", "templateId", "title")}
+            planned.append(item)
+            if calendar.reservation_flag(plan.get("isFinish", False)):
+                continue
+            kind, course, code = plan.get("type"), plan.get("courseId"), plan.get("code")
+            if (type(kind) is int and kind in PLAN_CALENDAR_TYPES and type(course) is int and course > 0
+                    and not calendar._has_calendar_id(plan, "templateId")):
+                item.update(courseId=course, type=kind, openWith={"tool": "get_planned_session",
+                                                               "course_id": course, "type": kind})
+            elif (("type" not in plan or (type(kind) is int and kind == 3))
+                  and not any(calendar._has_calendar_id(plan, key) for key in ("courseId", "courseReservationId"))
+                  and positive_id(plan.get("templateId")) and valid_code(code) and code == code.strip() and code.isprintable()):
+                item["openWith"] = {"tool": "get_workout", "code": code}
     return {"month": month, "workouts": planned}
+
+
+def get_planned_session(app: App, course_id: Annotated[int, Field(strict=True, gt=0)],
+                        type: Annotated[int, Field(strict=True)] | None = None) -> JsonObject:
+    """Read prescribed exercises and sets. Use course_id and type from get_planned_workouts
+    openWith (1 or 2 for an official course, 4 for AI). AI responses are not live-verified.
+    Omit type only for an official course from browse_programs. Use get_workout for templates."""
+    return workouts.get_planned_session(app, course_id, type)
 
 
 def schedule_workout(app: App, date: str, code: str) -> JsonObject:
@@ -79,7 +105,7 @@ def unschedule_workout(app: App, date: str, code: str) -> JsonObject:
 READS: tuple[Tool, ...] = (
     check_connection, get_calendar, get_session_detail, get_exercise_history, get_planned_workouts,
     workouts.list_my_workouts, workouts.get_workout, exercises.list_exercises, exercises.get_exercise,
-    exercises.list_accessories, calendar.browse_programs, workouts.get_planned_session, coaching.get_strength_profile,
+    exercises.list_accessories, calendar.browse_programs, get_planned_session, coaching.get_strength_profile,
     coaching.suggest_load, coaching.get_muscle_balance, memory_tools.get_preferences,
     memory_tools.list_facts, offmachine.get_off_machine_log,
 )

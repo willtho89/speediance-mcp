@@ -178,6 +178,38 @@ class TestCoach(unittest.TestCase):
             self.assertEqual(day["date"], "2026-09-01")
             self.assertEqual([p["trainingId"] for p in day["trainingPlanList"]], [5000])
 
+    def test_reserved_courses_ai_and_templates_open_with_the_right_tool(self):
+        from tests.test_planned_course import AI, COURSE, GROUPS, PLAN
+
+        app, fake = setup(self)
+        fake.routes["GET", COURSE] = PLAN
+        fake.routes["GET", AI] = dict(PLAN, isAICourse=True)
+        fake.routes["GET", GROUPS] = []
+        code = "a" * 24
+        bookings = [{"courseId": 2577, "type": t} for t in (1, 2, 4)]
+        bookings.extend([{"templateId": 9001, "type": 3, "code": code},
+                         {"courseId": True, "type": 1}, {"courseId": 2577, "type": 4, "templateId": 12},
+                         {"courseId": 2577}, {"courseId": 2577, "type": 4, "isFinish": 1}])
+        fake.routes["GET", MONTH_PATH] = [{"date": DATE, "trainingPlanList": [
+            dict(b, isReservation=True, privateField="hidden") for b in bookings]}]
+        server = training_server(app)
+        description = next(t.description for t in asyncio.run(server.list_tools()) if t.name == "get_planned_session")
+        self.assertIn("get_planned_workouts", description)
+        def call(name, args):
+            result = asyncio.run(server.call_tool(name, args))
+            return result.structured_content or json.loads(result.content[0].text)
+        items = call("get_planned_workouts", {"month": DATE[:7]})["workouts"]
+        self.assertNotIn("hidden", str(items))
+        for item, kind in zip(items[:3], (1, 2, 4), strict=True):
+            opened = item["openWith"].copy()
+            name = opened.pop("tool")
+            self.assertEqual(opened, {"course_id": 2577, "type": kind})
+            self.assertEqual(call(name, opened)["planType"], "ai" if kind == 4 else "course")
+        self.assertEqual(items[3]["openWith"], {"tool": "get_workout", "code": code})
+        self.assertEqual(call("get_workout", {"code": code})["id"], 9001)
+        self.assertFalse(any("openWith" in item for item in items[4:]))
+        self.assertTrue(all(r.method == "GET" for r in fake.requests))
+
     def test_comparison_rejects_skips_and_duplicate_movements(self):
         item = {"groupId": 10, "kind": "reps", "name": "Example", "setLog": [{"weight": 20, "reps": 12}] * 2}
         self.assertIn(10, watch.comparable({"exercises": [item]}))
