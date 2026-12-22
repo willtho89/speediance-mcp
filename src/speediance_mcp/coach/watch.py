@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from datetime import date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from math import isfinite
 from zoneinfo import ZoneInfo
 
@@ -11,6 +11,7 @@ from ..speediance.routes import MANUAL_TYPE
 from ..tools._common import session_exercises
 from ..tools.calendar import completed_session
 from ..tools.context import App
+from .followup import session_times
 from .settings import Jobs, Messages
 
 type Movement = tuple[float, tuple[int | None, ...], tuple[int, ...], str]
@@ -70,19 +71,21 @@ def suggestion(current: Session, previous: Session, messages: Messages) -> tuple
     return max(findings, default=None)
 
 
-def review(app: App, today: date, settings: Jobs, state: JsonObject | None) -> tuple[JsonObject, str]:
+def review(app: App, now: datetime, settings: Jobs, state: JsonObject | None) -> tuple[JsonObject, str]:
     zone = ZoneInfo(settings.timezone)
+    today = now.date()
     sessions: dict[int, tuple[datetime, JsonObject]] = {}
     for record in app.api.history(str(today - timedelta(days=35)), str(today), require_list=True):
         if not completed_session(record, from_history=True) or str(record.get("type")) == str(MANUAL_TYPE):
             continue
         try:
             ident = int(record["trainingId"])
-            stamp = datetime.fromisoformat(record["startTime"])
-        except (ValueError, KeyError, TypeError):
+            stamp, _ = session_times(record, zone, now)
+        except (ValueError, KeyError, TypeError, OverflowError):
             continue
-        if stamp.tzinfo is not None:
-            stamp = stamp.astimezone(zone).replace(tzinfo=None)
+        if stamp is None:
+            continue
+        stamp = stamp.astimezone(UTC)
         if ident > 0 and (ident not in sessions or stamp > sessions[ident][0]):
             sessions[ident] = stamp, record
     updated: JsonObject = {"schema": 1, "seen": sorted(sessions)}
@@ -103,7 +106,7 @@ def review(app: App, today: date, settings: Jobs, state: JsonObject | None) -> t
     ordered = sorted(((s[0], key) for key, s in sessions.items()), reverse=True)
     findings = []
     for index, (stamp, ident) in enumerate(ordered[:8]):
-        if ident in state["seen"] or not today - timedelta(days=1) <= stamp.date() <= today:
+        if ident in state["seen"] or not today - timedelta(days=1) <= stamp.astimezone(zone).date() <= today:
             continue
         current = fetch(ident)
         if not current[2]:

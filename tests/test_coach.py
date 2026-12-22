@@ -224,6 +224,37 @@ class TestJobs(unittest.TestCase):
         self.assertEqual(jobs.run(app, settings, "status", DATE), "no")
         self.assert_no_posts(fake)
 
+    def test_status_checks_session_times_against_local_clock_in_both_feeds(self):
+        from speediance_mcp.coach import jobs
+
+        for day, now, start, end, expected in (
+            (DATE, "12:00+02:00", "18:00", "19:00", "unknown"),
+            (DATE, "12:00+02:00", "11:30", "12:30", "unknown"),
+            (DATE, "12:00+02:00", "11:30", "10:30", "unknown"),
+            (DATE, "12:00+02:00", "11:30", "12:00", "yes"),
+            ("2026-03-29", "04:00+02:00", "02:30", "03:30", "unknown"),
+            ("2026-10-25", "02:10+01:00", "01:45", "02:45", "unknown"),
+            ("2026-10-25", "02:10+01:00", "01:45+02:00", "02:45+01:00", "unknown"),
+            ("2026-10-25", "02:10+01:00", "01:45+02:00", "02:45+02:00", "yes"),
+        ):
+            for raw in (False, True):
+                with self.subTest(day=day, start=start, end=end, raw=raw):
+                    app, fake = setup(self)
+                    settings = self.settings(app.home)
+                    settings.timezone = "Europe/Berlin"
+                    row = dict(fx.HISTORY[0], startTime=f"{day}T{start}", endTime=f"{day}T{end}")
+                    plans = [dict(row, isFinish=1)] if raw else []
+                    fake.routes["GET", MONTH_PATH] = [{"date": day, "trainingPlanList": plans}]
+                    fake.routes["GET", fx.HISTORY_PATH] = [] if raw else [row]
+                    clock_time = datetime.fromisoformat(f"{day}T{now}")
+                    with patch("speediance_mcp.coach.jobs.datetime") as clock:
+                        clock.now.return_value = clock_time
+                        self.assertEqual(jobs.run(app, settings, "status", day), expected)
+                        if not raw:
+                            seen = watch.review(app, clock_time, settings, None)[0]["seen"]
+                            self.assertEqual(bool(seen), expected == "yes")
+                    self.assert_no_posts(fake)
+
     def test_status_retains_completed_raw_calendar_entries(self):
         from speediance_mcp.coach import jobs
 
@@ -246,7 +277,7 @@ class TestJobs(unittest.TestCase):
                 history[0].update(flags)
                 self.assertEqual(jobs.run(app, settings, "status", "2026-08-31"), "yes" if done else "no")
                 self.assertEqual(bool(tools.get_calendar(app, "2026-08")["days"]), done)
-                self.assertEqual(watch.review(app, today, settings, None)[0]["seen"], [5000] if done else [])
+                self.assertEqual(watch.review(app, noon(today), settings, None)[0]["seen"], [5000] if done else [])
                 self.assert_no_posts(fake)
 
     def test_uncertain_or_unfinished_history_never_triggers_automatic_writes(self):
@@ -309,7 +340,7 @@ class TestJobs(unittest.TestCase):
                     with self.assertRaises(SpeedianceError):
                         tools.get_calendar(app, "2026-09")
                     with self.assertRaises(SpeedianceError):
-                        watch.review(app, today, settings, None)
+                        watch.review(app, noon(today), settings, None)
 
     def test_calendar_reservation_day_without_plans_is_not_clear(self):
         app, fake, settings, today, _, _ = self.followup_fixture(derive=True)

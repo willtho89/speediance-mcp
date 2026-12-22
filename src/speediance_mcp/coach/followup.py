@@ -39,12 +39,30 @@ def _local_time(stamp: datetime, zone: ZoneInfo) -> datetime:
     return local
 
 
-def _session_start(row: JsonObject, zone: ZoneInfo) -> datetime:
-    value = row.get("startTime")
+def _timestamp(value: object) -> datetime:
     if not isinstance(value, str) or len(value) <= 10:
         raise ValueError("Missing session timestamp.")
-    start = datetime.fromisoformat(value)
-    return start.astimezone(zone) if start.tzinfo else start
+    return datetime.fromisoformat(value)
+
+
+def session_times(row: JsonObject, zone: ZoneInfo, now: datetime) -> tuple[datetime | None, datetime | None]:
+    """Validate all supplied times. Calendar entries can have a finish flag alone."""
+    start = _timestamp(row["startTime"]) if "startTime" in row else None
+    end = _timestamp(row["endTime"]) if "endTime" in row else None
+    if start and end and (start.tzinfo is None) != (end.tzinfo is None):
+        raise ValueError("Inconsistent source session timestamps.")
+    start = _local_time(start, zone) if start else None
+    end = _local_time(end, zone) if end else None
+    cutoff = _local_time(now, zone).astimezone(UTC)
+    if (start and start.astimezone(UTC) >= cutoff) or (end and end.astimezone(UTC) > cutoff):
+        raise ValueError("Session has not finished yet.")
+    if start and end and start.astimezone(UTC) >= end.astimezone(UTC):
+        raise ValueError("Inconsistent source session timestamps.")
+    if start and not end and "trainingTime" in row:
+        seconds = positive_id(row["trainingTime"])
+        if not seconds or start.astimezone(UTC) + timedelta(seconds=seconds) > cutoff:
+            raise ValueError("Unconfirmed session duration.")
+    return start, end
 
 
 def _history(api: SpeedianceAPI, first: date, last: date, zone: ZoneInfo) -> Iterator[tuple[datetime, JsonObject]]:
@@ -52,29 +70,25 @@ def _history(api: SpeedianceAPI, first: date, last: date, zone: ZoneInfo) -> Ite
     for row in api.history(str(first - DAY), str(last + DAY), require_list=True):
         if "belongUserHealth" in row and calendar.reservation_flag(row["belongUserHealth"]):
             continue
-        start = _session_start(row, zone)
+        start = _timestamp(row.get("startTime"))
+        if start.tzinfo is not None:
+            start = start.astimezone(zone)
         if first <= start.date() <= last:
             yield start, row
 
 
 def finished(records: list[tuple[datetime, JsonObject]], settings: Jobs, now: datetime) -> Source | None:
     candidates = []
-    for start, row in records:
+    for _, row in records:
         ident = positive_id(row.get("trainingId"))
         if str(row.get("type")) != "5" or row.get("title") not in settings.schedule.values():
             continue
         if not calendar.completed_session(row, from_history=True):
             return None
-        duration, end_text = positive_id(row.get("trainingTime")), row.get("endTime")
-        if not (ident and duration and isinstance(end_text, str) and len(end_text) > 10):
+        duration = positive_id(row.get("trainingTime"))
+        start, end = session_times(row, ZoneInfo(settings.timezone), now)
+        if not (ident and duration and start and end):
             raise ValueError("Incomplete source session.")
-        end = datetime.fromisoformat(end_text)
-        if (end.tzinfo is None) != (start.tzinfo is None):
-            raise ValueError("Inconsistent source session timestamps.")
-        zone = ZoneInfo(settings.timezone)
-        start, end = _local_time(start, zone), _local_time(end, zone)
-        if not start.astimezone(UTC) < end.astimezone(UTC) <= now.astimezone(UTC):
-            raise ValueError("Unfinished or inconsistent source session.")
         candidates.append(Source(start.date(), ident, row["title"], start.isoformat(), end.isoformat(), duration))
     if len({s.ident for s in candidates}) != len(candidates):
         raise ValueError("Ambiguous source history.")
