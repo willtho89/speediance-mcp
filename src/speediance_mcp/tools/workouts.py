@@ -50,8 +50,9 @@ def get_workout(app, code: str) -> dict:
     Chain and eccentric overload amounts are not available in the template."""
     row = select_template(app, code)
     detail = app.api.template(row["code"])
-    if not detail:
-        raise ToolError(f"Speediance returned no detail for template {code!r}.")
+    problems = _detail_identity_problems(detail, row, app.api.device_type)
+    if problems:
+        raise ToolError(" ".join(problems))
     workout = read_template(detail)
     variants = _by_variant(app)
     for exercise in workout["exercises"]:

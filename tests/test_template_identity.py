@@ -61,6 +61,34 @@ class TestTemplateIdentity(unittest.TestCase):
                     workouts.get_workout(app, "42")
                 self.assertEqual(fake.calls("GET", fx.TEMPLATE_DETAIL_PATH), [])
 
+    def test_get_rejects_each_conflicting_detail_identity(self):
+        code = fx.TEMPLATES[0]["code"]
+        for field, value, error in (("id", 7, "id"), ("code", "different", "code"),
+                                    ("deviceType", 2, "device type")):
+            with self.subTest(field=field):
+                routes = fx.standard_routes()
+                routes[("GET", fx.TEMPLATE_DETAIL_PATH)] = {**fx.TEMPLATE_9001, field: value}
+                app, fake = make_app(self, routes)
+                with self.assertRaisesRegex(ToolError, rf"conflicting {error}\b"):
+                    workouts.get_workout(app, code)
+                request, = fake.calls("GET", fx.TEMPLATE_DETAIL_PATH)
+                self.assertEqual(request.url.params["code"], code)
+                self.assert_no_writes(fake)
+
+    def test_get_accepts_detail_with_one_matching_identity(self):
+        code = fx.TEMPLATES[0]["code"]
+        for kept in ("id", "code"):
+            with self.subTest(kept=kept):
+                routes = fx.standard_routes()
+                detail = {**fx.TEMPLATE_9001, "id": "9001", "deviceType": "1"}
+                del detail["id" if kept == "code" else "code"]
+                routes[("GET", fx.TEMPLATE_DETAIL_PATH)] = detail
+                app, _ = make_app(self, routes)
+                result = workouts.get_workout(app, code)
+                self.assertEqual(result[kept], detail[kept])
+                self.assertEqual(result["name"], detail["name"])
+                self.assertEqual(len(result["exercises"]), 1)
+
     def test_invalid_snapshots_and_duplicate_selected_identities_refuse_delete(self):
         row = {"id": 1, "code": "target"}
         for rows in (None, {}, False, "", [row, None], [row, row],
@@ -325,6 +353,65 @@ class TestCreateIdentity(unittest.TestCase):
 
 
 class TestDeleteIdentity(unittest.TestCase):
+    def test_partial_template_list_cannot_authorize_deletion(self):
+        row = {"id": 7, "code": "42"}  # A missing row could have numeric ID 42.
+        for status, headers in ((206, {"Content-Range": "items 0-0/2"}), (206, {}),
+                                (200, {"Content-Range": "items 0-0/2"})):
+            with self.subTest(status=status, headers=headers):
+                partial = httpx2.Response(status, headers=headers, json={"code": 0, "data": [row]})
+                snapshots = iter([partial, []])
+                app, fake = make_app(self, {("GET", fx.TEMPLATES_PATH): lambda _: next(snapshots),
+                                            ("DELETE", fx.DELETE_TEMPLATE_PATH): True})
+                try:
+                    with self.assertRaisesRegex(ToolError, "workout template list"):
+                        workouts.delete_workout(app, 42)
+                finally:
+                    self.assertEqual(fake.calls("DELETE", fx.DELETE_TEMPLATE_PATH), [])
+
+    def test_partial_template_readback_cannot_confirm_deletion(self):
+        row = {"id": 7, "code": "target"}
+        partial = httpx2.Response(206, json={"code": 0, "data": []})
+        snapshots = iter([[row], partial])
+        app, fake = make_app(self, {("GET", fx.TEMPLATES_PATH): lambda _: next(snapshots),
+                                    ("DELETE", fx.DELETE_TEMPLATE_PATH): True})
+        with self.assertRaisesRegex(ToolError, "before retrying"):
+            workouts.delete_workout(app, "target")
+        self.assertEqual(len(fake.calls("DELETE", fx.DELETE_TEMPLATE_PATH)), 1)
+        self.assertEqual(len(fake.calls("GET", fx.TEMPLATES_PATH)), 2)
+
+    def test_explicit_partial_metadata_cannot_confirm_deletion(self):
+        row = {"id": 7, "code": "target"}
+        for headers, metadata in (
+            ({"Link": '</templates?pageNo=2>; rel="next"'}, {}),
+            ({"X-Total-Count": "1"}, {}),
+            ({}, {"partial": True}),
+            ({}, {"hasMore": True}),
+            ({}, {"total": 1}),
+            ({}, {"pagination": {"totalCount": 1}}),
+            ({}, {"pagination": {"nextPage": 2}}),
+        ):
+            with self.subTest(headers=headers, metadata=metadata):
+                partial = httpx2.Response(200, headers=headers, json={"code": 0, "data": [], **metadata})
+                snapshots = iter([[row], partial])
+                app, fake = make_app(self, {("GET", fx.TEMPLATES_PATH): lambda _: next(snapshots),
+                                            ("DELETE", fx.DELETE_TEMPLATE_PATH): True})
+                with self.assertRaisesRegex(ToolError, "before retrying"):
+                    workouts.delete_workout(app, "target")
+                self.assertEqual(len(fake.calls("DELETE", fx.DELETE_TEMPLATE_PATH)), 1)
+
+    def test_complete_metadata_does_not_block_deletion(self):
+        row = {"id": 7, "code": "target"}
+        snapshots = iter([
+            httpx2.Response(200, headers={"X-Total-Count": "1"}, json={
+                "code": 0, "data": [row], "pagination": {"totalCount": 1, "nextPage": None},
+            }),
+            httpx2.Response(200, json={"code": 0, "data": [], "total": 0, "partial": False, "hasMore": False}),
+        ])
+        app, fake = make_app(self, {("GET", fx.TEMPLATES_PATH): lambda _: next(snapshots),
+                                    ("DELETE", fx.DELETE_TEMPLATE_PATH): True})
+        self.assertTrue(workouts.delete_workout(app, "target")["deleted"])
+        self.assertEqual(len(fake.calls("DELETE", fx.DELETE_TEMPLATE_PATH)), 1)
+
     def test_error_envelope_with_empty_readback_is_not_proof_of_deletion(self):
         row = {"id": 7, "code": "target"}
         invalid = httpx2.Response(200, json={"code": 0, "success": False, "data": []})
@@ -394,6 +481,25 @@ class TestTemplateWriteAuth(unittest.TestCase):
         request, = fake.calls("DELETE", fx.DELETE_TEMPLATE_PATH)
         self.assertEqual(request.headers["Token"], "synthetic-refresh")
 
+    def test_partial_readback_after_same_scope_token_rotation_is_not_success(self):
+        for auth_code in (90, 91):
+            with self.subTest(auth_code=auth_code):
+                def templates(request):
+                    if not fake.calls("DELETE", fx.DELETE_TEMPLATE_PATH):
+                        return [{"id": 7, "code": "target"}]
+                    if request.headers["Token"] == CREDS.token:
+                        save_credentials(replace(CREDS, token="synthetic-refresh"), app.home)
+                        return api_error(auth_code, "Renew session")
+                    return httpx2.Response(206, json={"code": 0, "data": []})
+
+                app, fake = make_app(self, {("GET", fx.TEMPLATES_PATH): templates,
+                                            ("DELETE", fx.DELETE_TEMPLATE_PATH): True})
+                with self.assertRaisesRegex(ToolError, "before retrying"):
+                    workouts.delete_workout(app, "target")
+                self.assertEqual(len(fake.calls("DELETE", fx.DELETE_TEMPLATE_PATH)), 1)
+                self.assertEqual([r.headers["Token"] for r in fake.calls("GET", fx.TEMPLATES_PATH)],
+                                 [CREDS.token, CREDS.token, "synthetic-refresh"])
+
     def test_redirect_or_transport_failure_does_not_send_another_write(self):
         def transport_failure(request):
             raise httpx2.ReadError("Synthetic lost response", request=request)
@@ -435,6 +541,16 @@ class TestCustomReservations(unittest.TestCase):
     def app_with_calendar(self, readback, accepted=True):
         return make_app(self, {("GET", fx.TEMPLATES_PATH): [self.row], ("POST", fx.RESERVE_PATH): accepted,
                                ("GET", MONTH_PATH): readback})
+
+    def test_partial_calendar_readback_cannot_confirm_a_change(self):
+        for add, days in ((False, []), (True, [{"date": DATE, "trainingPlanList": [self.booking]}])):
+            with self.subTest(add=add):
+                partial = httpx2.Response(206, json={"code": 0, "data": days})
+                app, fake = self.app_with_calendar(partial)
+                with self.assertRaisesRegex(ToolError, "before retrying"):
+                    calendar.schedule_workout(app, DATE, "42", add=add)
+                self.assertEqual(len(fake.calls("POST", fx.RESERVE_PATH)), 1)
+                self.assertEqual(len(fake.calls("GET", MONTH_PATH)), 1)
 
     def test_legacy_template_booking_with_id_and_code_but_no_type(self):
         entry = {k: v for k, v in self.booking.items() if k != "type"}

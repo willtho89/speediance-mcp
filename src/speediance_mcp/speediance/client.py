@@ -112,6 +112,32 @@ def _tz_headers() -> dict[str, str]:
     return {"Timezone": tz_name, "Utc_offset": f"{sign}{minutes // 60:02d}{minutes % 60:02d}"}
 
 
+def _check_complete_list(resp: httpx2.Response, body: Any, data: Any) -> None:
+    # Check before unwrapping `data`: a list (including []) is not proof of completeness.
+    if (resp.status_code == 206 or "Content-Range" in resp.headers or any(
+        {"next", "prev", "previous"}.intersection(link.get("rel", "").lower().split())
+        for link in resp.links.values()
+    )):
+        raise SpeedianceError("Speediance returned a partial list.")
+    if not isinstance(data, list):
+        return  # The endpoint checks the expected response shape.
+    count = len(data)
+    if resp.headers.get("X-Total-Count", str(count)) != str(count):
+        raise SpeedianceError("Speediance list length disagrees with the reported total.")
+    if not isinstance(body, dict):
+        return
+    for metadata in (body, body.get("pagination")):
+        if not isinstance(metadata, dict):
+            continue
+        if any(metadata.get(key) for key in ("partial", "isPartial", "hasMore", "hasNext", "nextPage", "nextCursor")):
+            raise SpeedianceError("Speediance returned a partial list.")
+        for key in ("total", "totalCount"):
+            if key in metadata:
+                total = metadata[key]
+                if not ((type(total) is int and total == count) or total == str(count)):
+                    raise SpeedianceError("Speediance list length disagrees with the reported total.")
+
+
 class SpeedianceClient:
     def __init__(self, creds: Credentials | None, *, region: str | None = None, transport=None,
                  min_interval: float = 1.0, on_credentials: Callable[[Credentials], None] | None = None,
@@ -195,7 +221,7 @@ class SpeedianceClient:
     def request(self, method: str, path: str, *, params=None, json=None, auth: bool = True,
                 _retry: bool = True, _login_as: str | None = None, language: str | None = None,
                 allow_password_relogin: bool = True, require_success_status: bool = False,
-                require_write_ack: bool = False) -> Any:
+                require_write_ack: bool = False, require_complete_list: bool = False) -> Any:
         if auth and not self.creds:
             raise AuthExpired("Not logged in to Speediance.")
         self._throttle()
@@ -223,13 +249,15 @@ class SpeedianceClient:
         is_dict = isinstance(body, dict)
         code = body.get("code") if is_dict else None
         message = (body.get("message") or body.get("msg") or "") if is_dict else ""
-        if require_success_status and is_dict and "code" in body and type(code) is not int:
+        strict_status = require_success_status or require_complete_list
+        if strict_status and is_dict and "code" in body and type(code) is not int:
             raise SpeedianceError("Speediance returned an invalid response code.")
         if resp.status_code == 401 or code in AUTH_CODES:
             if auth and _retry and self._relogin(sent_token, allow_password=allow_password_relogin):
                 return self.request(method, path, params=params, json=json, auth=auth, _retry=False,
                                     allow_password_relogin=allow_password_relogin, language=language,
-                                    require_success_status=require_success_status, require_write_ack=require_write_ack)
+                                    require_success_status=require_success_status, require_write_ack=require_write_ack,
+                                    require_complete_list=require_complete_list)
             raise AuthExpired(message or "Speediance login expired.")
         if code == DISPLACED_CODE and auth:
             client_type = creds.client_type if creds else DEFAULT_CLIENT_TYPE
@@ -237,21 +265,25 @@ class SpeedianceClient:
                                          and client_type in RELOGIN_ON_DISPLACEMENT)):
                 return self.request(method, path, params=params, json=json, auth=auth, _retry=False,
                                     allow_password_relogin=allow_password_relogin, language=language,
-                                    require_success_status=require_success_status, require_write_ack=require_write_ack)
+                                    require_success_status=require_success_status, require_write_ack=require_write_ack,
+                                    require_complete_list=require_complete_list)
             raise AuthExpired(f"Speediance was signed in elsewhere with the same client type ({client_type}), "
                               "which ended this session.")
         if code not in (None, 0):
             if "do not have access" in message.lower():
                 raise WrongNamespace(message)
             raise Rejected(code, message, status_code=resp.status_code)
-        if require_success_status:
+        if strict_status:
             if not resp.is_success:
                 raise SpeedianceError(f"Speediance returned HTTP {resp.status_code}.")
             if is_dict and body.get("success", True) is not True:
                 raise SpeedianceError("Speediance did not report success.")
         if require_write_ack and not (body is True or (is_dict and type(code) is int and code == 0)):
             raise SpeedianceError("Speediance returned no valid acknowledgement for the template change.")
-        return body.get("data") if is_dict else body
+        data = body.get("data") if is_dict else body
+        if require_complete_list:
+            _check_complete_list(resp, body, data)
+        return data
 
     def get(self, path: str, params=None, *, language: str | None = None) -> Any:
         return self.request("GET", path, params=params, language=language)

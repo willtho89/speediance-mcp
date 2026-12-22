@@ -142,7 +142,7 @@ class SpeedianceAPI:
     def calendar(self, month: str, *, require_list: bool = False, require_success_status: bool = False) -> list:
         data = self.client.request("GET", "/api/app/v5/trainingCalendar/monthNew",
                                    params={"date": month, "selectedDeviceType": self.device_type},
-                                   require_success_status=require_success_status)
+                                   require_success_status=require_success_status, require_complete_list=require_list)
         if require_list and not isinstance(data, list):
             raise SpeedianceError("Speediance returned an invalid calendar.")
         return data or []
@@ -201,7 +201,7 @@ class SpeedianceAPI:
     def templates(self, *, require_list: bool = False) -> list[dict]:
         data = self.client.request("GET", "/api/app/v4/customTrainingTemplate/appPage",
                                    params={"pageNo": 1, "pageSize": -1, "deviceTypes": self.device_type},
-                                   require_success_status=require_list)
+                                   require_complete_list=require_list)
         if require_list and not isinstance(data, list):
             raise SpeedianceError("Speediance returned an invalid workout template list.")
         return data or []
