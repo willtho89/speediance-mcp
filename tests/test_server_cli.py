@@ -25,6 +25,7 @@ EXPECTED_TOOLS = {
     "get_strength_profile", "list_exercises", "mark_exercise", "list_my_workouts", "get_workout",
     "create_workout", "update_workout", "delete_workout", "schedule_workout", "suggest_load",
     "get_preferences", "set_preferences", "remember_fact", "forget_fact", "list_facts", "import_facts",
+    "get_weekly_training_summary",
     "unschedule_workout", "get_training_stats", "compare_sessions", "browse_programs", "get_exercise",
     "list_accessories", "get_heart_rate", "get_muscle_balance",
     "log_off_machine_workout", "get_off_machine_log", "delete_off_machine_day", "get_planned_session",

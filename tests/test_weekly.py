@@ -1,0 +1,58 @@
+"""Weekly history summaries, including the public MCP interface."""
+
+import asyncio
+import json
+import unittest
+
+from mcp.server.mcpserver.exceptions import ToolError
+
+from speediance_mcp.server import build_server
+from speediance_mcp.tools import sessions
+from tests import fixtures as fx
+from tests.helpers import make_app
+
+
+class TestWeeklySummary(unittest.TestCase):
+    def test_calendar_boundaries_empty_weeks_and_imports(self):
+        rows = [
+            {"startTime": "2026-08-31 06:00:00", "trainingId": 4, "trainingTime": 120},
+            {"startTime": "2026-08-30 23:59:59", "trainingId": 1, "trainingTime": 65, "totalCapacity": 12.5},
+            {"startTime": "2026-08-30 06:00:00", "trainingId": 2, "trainingTime": 85, "totalCapacity": 13},
+            {"startTime": "2026-08-24 00:00:00", "trainingId": 3, "trainingTime": 60, "type": 10},
+            {"startTime": "2026-08-25", "trainingId": 5, "belongUserHealth": 1, "trainingTime": 3600},
+            {"startTime": "2026-08-26", "trainingTime": 1500, "totalCapacity": 1000},
+            {"startTime": "2026-08-16", "trainingId": 6},
+            {"startTime": "2026-09-01", "trainingId": 7},
+            {"startTime": "invalid", "trainingId": 8},
+        ]
+        app, fake = make_app(self, {("GET", fx.HISTORY_PATH): rows})
+        result = sessions.get_weekly_training_summary(app, weeks=3)
+        self.assertEqual(len(fake.requests), 1)
+        request, = fake.calls("GET", fx.HISTORY_PATH)
+        self.assertEqual(dict(request.url.params), {"startDate": "2026-08-17", "endDate": "2026-08-31"})
+        self.assertEqual(result["displayUnit"], "lb")
+        self.assertEqual(result["weeks"], [
+            {"start": "2026-08-17", "end": "2026-08-23", "sessions": 0, "trainingDays": 0,
+             "trainingMinutes": 0, "volume": 0, "manualSessions": 0, "phoneActivities": 0},
+            {"start": "2026-08-24", "end": "2026-08-30", "sessions": 3, "trainingDays": 2,
+             "trainingMinutes": 4, "volume": 25.5, "manualSessions": 1, "phoneActivities": 2},
+            {"start": "2026-08-31", "end": "2026-08-31", "sessions": 1, "trainingDays": 1,
+             "trainingMinutes": 2, "volume": 0, "manualSessions": 0, "phoneActivities": 0},
+        ])
+
+    def test_invalid_span_does_not_contact_speediance(self):
+        app, fake = make_app(self)
+        for weeks in (0, 53, True, 2.5):
+            with self.subTest(weeks=weeks), self.assertRaises(ToolError):
+                sessions.get_weekly_training_summary(app, weeks=weeks)
+        self.assertFalse(fake.requests)
+
+    def test_mcp_default_and_explicit_allowlist(self):
+        app, _ = make_app(self)
+        name = "get_weekly_training_summary"
+        server = build_server(app, allowed_tools=[name])
+        result = asyncio.run(server.call_tool(name, {}))
+        weeks = json.loads(result.content[0].text)["weeks"]
+        self.assertEqual(len(weeks), 4)
+        self.assertEqual([week["sessions"] for week in weeks], [1, 1, 1, 0])
+        self.assertEqual([week["phoneActivities"] for week in weeks], [0, 1, 0, 0])

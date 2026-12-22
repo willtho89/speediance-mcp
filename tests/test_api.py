@@ -62,6 +62,17 @@ class TestAPI(unittest.TestCase):
             kwargs["clock"] = clock
         return SpeedianceAPI(client, Path(tmp.name), **kwargs), fake, Path(tmp.name)
 
+    def test_library_discards_malformed_cache_even_when_fresh(self):
+        api, fake, home = self.make(clock=lambda: 1000.0)
+        cache = home / "library-Global-1.json"
+        for items in ({"id": 123}, [None], ["not a movement"]):
+            with self.subTest(items=items):
+                cache.write_text(json.dumps({"fetched_at": 999, "items": items}), encoding="utf-8")
+                library = api.library()
+                self.assertEqual(len(library), 7)
+                self.assertEqual(json.loads(cache.read_text(encoding="utf-8"))["items"], library)
+        self.assertEqual(len(fake.calls("GET", "/api/app/actionLibraryTab/list")), 3)
+
     def test_history_passes_dates(self):
         api, fake, _ = self.make()
         rows = api.history("2026-08-01", "2026-08-31")
