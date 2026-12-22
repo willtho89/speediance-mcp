@@ -164,7 +164,7 @@ def _reserve_template(
             booked = _confirmed_booking(app, date, row)
         else:
             booked = _booked_template(app, date, row)
-    except SpeedianceError as exc:
+    except (SpeedianceError, ToolError) as exc:
         raise ToolError(f"The calendar could not confirm the template change. {CHECK_BEFORE_RETRY}") from exc
     if booked != add:
         raise ToolError(f"The calendar did not show the requested template change. {CHECK_BEFORE_RETRY}")

@@ -111,6 +111,16 @@ class TestCoach(unittest.TestCase):
             fake.routes["GET", MONTH_PATH] = [{"date": DATE, "trainingPlanList": plans}]
             self.assertTrue(action(app, DATE, item["code"])["verified"])
 
+    def test_missing_template_after_reservation_warns_against_retry(self):
+        for action in (tools.schedule_workout, tools.unschedule_workout):
+            app, fake = setup(self)
+            inventories = iter([fx.TEMPLATES, []])
+            fake.routes["GET", fx.TEMPLATES_PATH] = lambda req, rows=inventories: next(rows)
+            fake.routes["POST", fx.RESERVE_PATH] = True
+            with self.assertRaisesRegex(ToolError, "could not confirm.*Check the Speediance app before retrying"):
+                action(app, DATE, "a" * 24)
+            self.assertEqual(len(fake.calls("POST", fx.RESERVE_PATH)), 1)
+
     def test_day_and_entry_reservations_must_agree(self):
         item = {"templateId": 9001, "code": "a" * 24, "isReservation": True}
         for action, flag, plans in ((tools.unschedule_workout, True, []),
@@ -240,6 +250,36 @@ class TestJobs(unittest.TestCase):
         store.details["a" * 24]["actionLibraryList"][0]["weights"] = "30,0"
         self.assertIn("Booked", followup.run(app, today, settings, {}, lambda _: None))
         self.assertEqual([float(v) for v in store.posts[0]["actionLibraryList"][0]["weights"].split(",")], [30, 0, 0])
+
+    def test_copy_rejects_lossy_set_conversions_before_either_write(self):
+        for change in ({"completionMethod": "2,2", "countType": "2,2"}, {"completionMethod": "1,2"},
+                       {"countType": "2,1"}, {"completionMethod": "1,1", "countType": "2,2"},
+                       {"level": "1,0"}, {"counterweight2": "0,12"},
+                       {"actionLibraryId": 6000, "leftRight": "1,0"}):
+            with self.subTest(change=change):
+                app, fake, settings, today, _, store = self.followup_fixture(derive=True)
+                store.details["a" * 24]["actionLibraryList"][0].update(change)
+                group = change.get("actionLibraryId", 3210) // 10
+                settings.derive.expected = [(group, 2)]
+                settings.derive.desired = [(group, 3)]
+                followup.run(app, today, settings, {}, lambda _: None)
+                self.assert_no_posts(fake)
+
+    def test_copy_preserves_time_and_repetition_units(self):
+        for group, method in ((321, "1"), (900, "2"), (700, "2")):
+            with self.subTest(group=group):
+                app, fake, settings, today, _, store = self.followup_fixture(derive=True)
+                settings.derive.expected = [(group, 2)]
+                settings.derive.desired = [(group, 3)]
+                source = store.details["a" * 24]["actionLibraryList"][0]
+                source.update(actionLibraryId=group * 10, completionMethod=f"{method},{method}",
+                              countType=f"{method},{method}", level="3,4" if group == 700 else "0,0")
+                if method == "2":
+                    source["weights"] = "0,0"
+                self.assertIn("Booked", followup.run(app, today, settings, {}, lambda _: None))
+                saved = store.posts[0]["actionLibraryList"][0]
+                for key in ("completionMethod", "countType"):
+                    self.assertEqual(saved[key], ",".join([method] * 3))
 
     def test_copy_rejects_stale_source_detail(self):
         for change in ({"name": "Changed"}, {"name": None}, {"isDeprecated": True}, {"isDeprecated": "unknown"}):

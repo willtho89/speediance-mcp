@@ -77,6 +77,25 @@ def get_workout(app: App, code: str) -> JsonObject:
     return _read_workout(app, select_template(app, code))
 
 
+def _check_copy_action(action: JsonObject, item: LibraryExercise, unit: str) -> None:
+    """Reject prescriptions the display model would silently reinterpret on save."""
+    stored = _preserved(action, item, unit)
+    kind = item["kind"]
+    expected = "1" if kind == "reps" else "2"
+    for key in ("completionMethod", "countType"):
+        value = stored.get(key)
+        if value is not None and any(v.strip() != expected for v in str(value).split(",")):
+            raise ToolError("The stored set type disagrees with the exercise library.")
+    for key in ("counterweight", "counterweight2", "level", "weights"):
+        if (key == "level" and kind == "level") or (key == "weights" and kind == "reps"):
+            continue
+        value = stored.get(key)
+        if value not in (None, "") and any(stored_number(v) != 0 for v in str(value).split(",")):
+            raise ToolError("The copy would lose stored resistance settings.")
+    if item["unilateral"] and any(v.strip() not in ("1", "2") for v in str(stored.get("leftRight")).split(",")):
+        raise ToolError("The copy would assign a side to a set without one.")
+
+
 def _read_workout(app: App, row: TemplateRow, *, for_copy: bool = False) -> JsonObject:
     detail = app.api.template(row["code"])
     problems = _detail_identity_problems(detail, row, app.api.device_type, require_pair=app.coach)
@@ -102,7 +121,7 @@ def _read_workout(app: App, row: TemplateRow, *, for_copy: bool = False) -> Json
             item = summarize_exercise(raw)
             if for_copy:
                 # Check raw values before sets_for_kind supplies display defaults.
-                _preserved(actions[index], item, app.api.unit)
+                _check_copy_action(actions[index], item, app.api.unit)
             exercise["groupId"] = item["groupId"]
             exercise["kind"] = item["kind"]
             exercise["sets"] = sets_for_kind(exercise["kind"], exercise["sets"])
