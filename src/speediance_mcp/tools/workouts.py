@@ -102,12 +102,12 @@ def _check_copy_action(action: JsonObject, item: LibraryExercise, unit: str) -> 
 
 
 def _active_detail(detail: JsonObject, row: TemplateRow) -> bool:
-    deprecated = detail.get("isDeprecated", False)
     actions = detail.get("actionLibraryList")
     return (isinstance(actions, list) and all(count is None or str(count) == str(len(actions))
                                                for count in (row.get("actionNum"), detail.get("actionNum")))
-            and detail.get("name") == row["name"] and type(deprecated) in (int, bool, str)
-            and deprecated in (False, "0", "false"))
+            and detail.get("name") == row["name"]
+            and all(type(flag) in (int, bool, str) and flag in (False, "0", "false")
+                    for flag in (detail.get("isDeprecated", False), row.get("isDeprecated", False))))
 
 
 def _ordered_actions(detail: JsonObject) -> list[JsonObject]:
@@ -511,6 +511,8 @@ def update_workout(
     problems = _detail_identity_problems(detail, row, app.api.device_type, require_pair=app.coach)
     if problems or detail is None:
         raise ToolError(f"{' '.join(problems)} {REFRESH_TEMPLATES}")
+    if app.coach and not _active_detail(detail, row):
+        raise ToolError(f"The template is inactive or its name or exercise count is inconsistent. {REFRESH_TEMPLATES}")
     try:
         unused = _ordered_actions(detail) if app.coach else stored_actions(detail)
     except ValueError as exc:
@@ -543,6 +545,15 @@ def update_workout(
         raise ToolError(f"The template name changed or is no longer usable. {REFRESH_TEMPLATES}")
     if exercises is None:
         _check_preserved_exercise_count(latest_row, len(unused))
+    if app.coach:
+        # A rename still replaces every exercise. Recheck the prescription after
+        # the inventory read, even when the ID and exercise count stayed the same.
+        current = app.api.template(latest_row["code"])
+        if (current is None or _detail_identity_problems(current, latest_row, app.api.device_type, require_pair=True)
+                or not _active_detail(current, latest_row)
+                or any(current.get(key) != detail.get(key)
+                       for key in ("name", "actionLibraryList", "bgColor", "totalCapacity"))):
+            raise ToolError(f"The template changed before saving. {REFRESH_TEMPLATES}")
     before_codes = {r["code"] for r in latest}
     try:
         receipt = app.api.save_template(body)

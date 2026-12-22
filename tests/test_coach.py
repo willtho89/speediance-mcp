@@ -103,6 +103,38 @@ class TestCoach(unittest.TestCase):
         self.assertEqual([body["name"] for body in store.posts], ["Sample", "Edited"])
         self.assertEqual(len(fake.calls("POST", BYPASS)), 1)
 
+    def test_rename_checks_count_in_detail_even_without_inventory_count(self):
+        from speediance_mcp.tools import workouts
+
+        for count in (2, "2", 1, "1"):
+            with self.subTest(count=count):
+                store = TemplateStore()
+                store.rows[0].pop("actionNum")
+                store.details["a" * 24]["actionNum"] = count
+                app, fake = setup(self, store.routes())
+                if int(count) == 1:
+                    self.assertTrue(workouts.update_workout(app, "a" * 24, name="Edited")["verified"])
+                    self.assertEqual(len(store.posts), 1)
+                else:
+                    with self.assertRaisesRegex(ToolError, "exercise count"):
+                        workouts.update_workout(app, "a" * 24, name="Edited")
+                    self.assertFalse(fake.calls("POST", fx.SAVE_TEMPLATE_PATH))
+
+    def test_rename_does_not_replace_an_intervening_edit(self):
+        from speediance_mcp.tools import workouts
+
+        store = TemplateStore()
+        app, fake = setup(self, store.routes())
+        def detail(req):
+            result = store.details["a" * 24]
+            if len(fake.calls("GET", fx.TEMPLATE_DETAIL_PATH)) == 2:
+                result["actionLibraryList"][0]["weights"] = "33,35"
+            return result
+        fake.routes["GET", fx.TEMPLATE_DETAIL_PATH] = detail
+        with self.assertRaisesRegex(ToolError, "changed before saving"):
+            workouts.update_workout(app, "a" * 24, name="Edited")
+        self.assertFalse(store.posts)
+
     def test_calendar_requires_explicit_day_and_exact_pair(self):
         item = {"templateId": 9001, "code": "a" * 24, "isReservation": True}
         for plans in (None, [item, item], [dict(item, templateId=None)], [dict(item, isReservation=1.0)],
