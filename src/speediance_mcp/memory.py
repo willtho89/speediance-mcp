@@ -10,8 +10,11 @@ import json
 import re
 import sqlite3
 import threading
+from collections.abc import Callable, Iterator, Set
 from pathlib import Path
-from typing import Callable
+from typing import TypedDict
+
+from .models import JsonObject, OffMachineSet
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);
@@ -153,18 +156,46 @@ LEGACY_HINT = ("legacyUnreviewed lists facts from the old free-form store that n
                "first) or remember_fact with supersedes=[its id] — a fact over 600 characters can be split into "
                "several pieces that each list supersedes=[its id] in ONE import_facts call — and forget_fact the "
                "rest.")
-PREF_DEFAULTS = {"goal": None, "training_days": [], "session_minutes": None,
-                 "load_anchors": {}, "owned_equipment": [], "unusable_equipment": []}
+
+
+class Preferences(TypedDict):
+    goal: str | None
+    training_days: list[str]
+    session_minutes: int | None
+    load_anchors: dict[str, float]
+    owned_equipment: list[str]
+    unusable_equipment: list[str]
+
+
+class CleanFact(TypedDict):
+    text: str
+    kind: str
+    category: str
+    severity: str | None
+    scope: str | None
+    supersedes: list[int]
+    expires_days: int
+    source: str
+
+
+class ImportReport(TypedDict):
+    accepted: list[JsonObject]
+    deduped: list[JsonObject]
+    rejected: list[JsonObject]
+    superseded: list[int]
+    dryRun: bool
+
+
 MARKS = ("preferred", "avoided")
 
 
 def _iso(moment: dt.datetime) -> str:
-    return moment.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return moment.astimezone(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 class Memory:
-    def __init__(self, path: Path, *, now: Callable[[], dt.datetime] | None = None):
-        self._now = now or (lambda: dt.datetime.now(dt.timezone.utc))
+    def __init__(self, path: Path, *, now: Callable[[], dt.datetime] | None = None) -> None:
+        self._now = now or (lambda: dt.datetime.now(dt.UTC))
         self._lock = threading.Lock()
         # Tools run in worker threads, so the connection is shared under a lock. A short
         # lock timeout lets a momentary cross-process lock (the companion web app writing
@@ -196,7 +227,7 @@ class Memory:
 
     # --- curated facts (docs/specs/2026-09-28-curated-facts.md) ---------------------------------------
     @contextlib.contextmanager
-    def _transaction(self, commit: bool = True):
+    def _transaction(self, commit: bool = True) -> Iterator[sqlite3.Connection]:
         """One IMMEDIATE transaction under the lock; rolled back on error or when commit is False."""
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
@@ -210,9 +241,18 @@ class Memory:
             else:
                 self._db.rollback()
 
-    def remember_fact(self, text: str, *, kind: str, category: str, severity: str | None = None,
-                      scope: str | None = None, supersedes=None, expires_days: int | None = None,
-                      source: str = "inferred") -> dict:
+    def remember_fact(
+        self,
+        text: str,
+        *,
+        kind: str,
+        category: str,
+        severity: str | None = None,
+        scope: str | None = None,
+        supersedes: list[int] | int | None = None,
+        expires_days: int | None = None,
+        source: str = "inferred",
+    ) -> JsonObject:
         """Validate and store one fact. Returns {saved: True, fact, superseded} or, for a near-duplicate of
         an active fact, {saved: False, nearMatch, message} without writing. Invalid input raises ValueError."""
         item = {"text": text, "kind": kind, "category": category, "severity": severity, "scope": scope,
@@ -222,6 +262,7 @@ class Memory:
             clean = _clean_fact(item)
             outcome, payload, similarity = self._write_fact(db, clean, now)
         if outcome == "deduped":
+            assert similarity is not None
             match, pct = payload["id"], int(similarity * 100)
             diffs = _differences(payload, clean)
             if diffs:
@@ -235,14 +276,14 @@ class Memory:
                     "differences": diffs, "message": message}
         return {"saved": True, "fact": payload, "superseded": clean["supersedes"]}
 
-    def import_facts(self, items, dry_run: bool = False) -> dict:
+    def import_facts(self, items: list[JsonObject], dry_run: bool = False) -> ImportReport:
         """Run every single-write rule on each item, in order, in one transaction (rolled back for a dry
         run, so the dry-run report is exactly what the live run would produce)."""
         if not isinstance(items, list):
             raise ValueError("facts must be a list of fact objects")
         if len(items) > MAX_IMPORT:
             raise ValueError(f"Import is {len(items):,} facts; the limit is {MAX_IMPORT} per call. Split it.")
-        report = {"accepted": [], "deduped": [], "rejected": [], "superseded": [], "dryRun": bool(dry_run)}
+        report: ImportReport = {"accepted": [], "deduped": [], "rejected": [], "superseded": [], "dryRun": bool(dry_run)}
         now = self._now()
         batch_superseded: set[int] = set()
         with self._transaction(commit=not dry_run) as db:
@@ -271,8 +312,8 @@ class Memory:
                     batch_superseded.update(clean["supersedes"])
         return report
 
-    def _write_fact(self, db: sqlite3.Connection, clean: dict, now: dt.datetime,
-                    batch_superseded: set[int] | frozenset = frozenset()):
+    def _write_fact(self, db: sqlite3.Connection, clean: CleanFact, now: dt.datetime,
+                    batch_superseded: Set[int] = frozenset()) -> tuple[str, JsonObject, float | None]:
         """Inside an open transaction: check supersedes targets, then similarity, then insert and archive.
         Returns ("accepted", fact, None) or ("deduped", near_match_fact, score); raises ValueError.
         A target superseded earlier in the same import (batch_superseded) may be superseded again, so a
@@ -312,7 +353,7 @@ class Memory:
         row = db.execute("SELECT * FROM curated_facts WHERE id = ?", (new_id,)).fetchone()
         return "accepted", _fact_dict(row, now_iso), None
 
-    def forget_fact(self, fact_id: int) -> dict:
+    def forget_fact(self, fact_id: int) -> JsonObject:
         """Archive (never delete) a fact. A legacy fact awaiting review is archived as reviewed."""
         now_iso = _iso(self._now())
         with self._transaction() as db:
@@ -326,7 +367,7 @@ class Memory:
         return _fact_dict(row, now_iso)
 
     def list_facts(self, kind: str | None = None, category: str | None = None,
-                   include_archived: bool = False) -> list[dict]:
+                   include_archived: bool = False) -> list[JsonObject]:
         """The audit surface: facts oldest first, active only unless include_archived."""
         kind = _enum("kind", kind, FACT_KINDS) if kind else None
         category = _enum("category", category, FACT_CATEGORIES) if category else None
@@ -337,7 +378,7 @@ class Memory:
                 if (include_archived or _is_active(r, now_iso))
                 and (kind is None or r["kind"] == kind) and (category is None or r["category"] == category)]
 
-    def fact_digest(self) -> dict:
+    def fact_digest(self) -> JsonObject:
         """What a planning read gets: active facts grouped by kind, the 10 most recent observations,
         read-time conflicts, and the legacy facts still awaiting review (legacyUnreviewed) with their count."""
         now_iso = _iso(self._now())
@@ -364,20 +405,26 @@ class Memory:
         return digest
 
     # --- preferences ---------------------------------------------------------------
-    def preferences(self) -> dict:
+    def preferences(self) -> Preferences:
         with self._lock:
             rows = self._db.execute("SELECT key, value_json FROM preferences").fetchall()
-        prefs = json.loads(json.dumps(PREF_DEFAULTS))
-        prefs.update({r["key"]: json.loads(r["value_json"]) for r in rows if r["key"] in PREF_DEFAULTS})
-        return prefs
+        stored = {r["key"]: json.loads(r["value_json"]) for r in rows if r["key"] in Preferences.__required_keys__}
+        return {
+            "goal": stored.get("goal"),
+            "training_days": stored.get("training_days", []),
+            "session_minutes": stored.get("session_minutes"),
+            "load_anchors": stored.get("load_anchors", {}),
+            "owned_equipment": stored.get("owned_equipment", []),
+            "unusable_equipment": stored.get("unusable_equipment", []),
+        }
 
-    def set_preferences(self, **fields) -> dict:
-        unknown = set(fields) - set(PREF_DEFAULTS)
+    def set_preferences(self, **fields: object) -> Preferences:
+        unknown = set(fields) - Preferences.__required_keys__
         if unknown:
             raise ValueError(f"unknown preference(s): {', '.join(sorted(unknown))}")
         clean = {key: _validate(key, value) for key, value in fields.items() if value is not None}
         with self._lock, self._db:
-            if "load_anchors" in clean:
+            if "load_anchors" in clean and isinstance(clean["load_anchors"], dict):
                 # Merge into the saved anchors; a None value removes that anchor.
                 row = self._db.execute("SELECT value_json FROM preferences WHERE key = 'load_anchors'").fetchone()
                 anchors = json.loads(row["value_json"]) if row else {}
@@ -394,7 +441,7 @@ class Memory:
         return self.preferences()
 
     # --- exercise marks ------------------------------------------------------------
-    def mark_exercise(self, group_id: int, mark: str, name: str = "", reason: str = "") -> dict:
+    def mark_exercise(self, group_id: int, mark: str, name: str = "", reason: str = "") -> JsonObject:
         mark = (mark or "").strip().lower()
         if mark not in MARKS + ("none",):
             raise ValueError("mark must be 'preferred', 'avoided' or 'none'")
@@ -412,14 +459,14 @@ class Memory:
                     (int(group_id), mark, name or "", _iso(self._now()), reason))
         return {"groupId": int(group_id), "mark": mark, "name": name or "", "reason": reason}
 
-    def marks(self) -> dict[int, dict]:
+    def marks(self) -> dict[int, JsonObject]:
         with self._lock:
             rows = self._db.execute("SELECT group_id, mark, name, reason FROM exercise_marks").fetchall()
         return {r["group_id"]: {"mark": r["mark"], "name": r["name"], "reason": r["reason"]} for r in rows}
 
     # --- off-machine training ---------------------------------------------------------------------
-    def log_offmachine_sets(self, day: str, sets: list[dict], *, training_id: int | None = None,
-                            location: str = "") -> list[dict]:
+    def log_offmachine_sets(self, day: str, sets: list[JsonObject], *, training_id: int | str | None = None,
+                            location: str = "") -> list[OffMachineSet]:
         """Record the sets of one off-machine session; returns that day's stored rows.
 
         Every set is validated BEFORE anything is written, inside one transaction, so a
@@ -431,7 +478,8 @@ class Memory:
             raise ValueError("no sets given")
         location = (location or "").strip()[:OFFMACHINE_MAX_LOCATION]
         linked = int(training_id) if training_id not in (None, "") else None
-        prepared, counters = [], {}
+        prepared = []
+        counters: dict[tuple[int | None, str], int] = {}
         for entry in sets:
             entry = entry or {}
             name = str(entry.get("name") or "").strip()[:OFFMACHINE_MAX_NAME]
@@ -455,7 +503,7 @@ class Memory:
                 prepared)
         return self.offmachine_sets(day, day)
 
-    def offmachine_sets(self, start: str, end: str) -> list[dict]:
+    def offmachine_sets(self, start: str, end: str) -> list[OffMachineSet]:
         """Every off-machine set between two dates, inclusive, oldest first."""
         start, end = _offmachine_day(start), _offmachine_day(end)
         with self._lock:
@@ -464,8 +512,8 @@ class Memory:
                 "ORDER BY day, name, set_index, id", (start, end)).fetchall()
         return [_offmachine_row(r) for r in rows]
 
-    def offmachine_for_session(self, training_id: int | None = None,
-                               day: str | None = None) -> list[dict]:
+    def offmachine_for_session(self, training_id: int | str | None = None,
+                               day: str | None = None) -> list[OffMachineSet]:
         """Sets belonging to one Speediance manual session, by link then by date.
 
         A set may predate the Speediance manual record it belongs to, so the day is a
@@ -503,7 +551,7 @@ OFFMACHINE_SIDES = ("both", "left", "right")
 OFFMACHINE_SIDE_CODES = {"left": 1, "right": 2, "both": 0}
 
 
-def _offmachine_day(value) -> str:
+def _offmachine_day(value: object) -> str:
     """A YYYY-MM-DD string, or ValueError. Accepts a date/datetime or an ISO string."""
     if isinstance(value, (dt.date, dt.datetime)):
         return value.strftime("%Y-%m-%d")
@@ -512,7 +560,9 @@ def _offmachine_day(value) -> str:
     return text
 
 
-def _offmachine_reps(value) -> int:
+def _offmachine_reps(value: int | str | None) -> int:
+    if value is None:
+        raise ValueError("reps must be a whole number, got None")
     try:
         reps = int(value)
     except (TypeError, ValueError):
@@ -522,7 +572,7 @@ def _offmachine_reps(value) -> int:
     return reps
 
 
-def _offmachine_weight(value) -> float:
+def _offmachine_weight(value: float | str | None) -> float:
     """Load for one set. Zero is legitimate — a bodyweight movement is not an error."""
     if value in (None, ""):
         return 0.0
@@ -535,21 +585,21 @@ def _offmachine_weight(value) -> float:
     return round(weight, 2)
 
 
-def _offmachine_side(value) -> str:
+def _offmachine_side(value: object) -> str:
     side = str(value or "both").strip().lower()
     if side not in OFFMACHINE_SIDES:
         raise ValueError(f"side must be one of {OFFMACHINE_SIDES}, got {value!r}")
     return side
 
 
-def _offmachine_row(row) -> dict:
+def _offmachine_row(row: sqlite3.Row) -> OffMachineSet:
     return {"id": row["id"], "day": row["day"], "trainingId": row["training_id"],
             "groupId": row["group_id"], "name": row["name"], "setIndex": row["set_index"],
             "reps": row["reps"], "weight": row["weight"], "side": row["side"],
             "location": row["location"], "note": row["note"]}
 
 
-def _validate(key: str, value):
+def _validate(key: str, value: object) -> str | int | list[str] | dict[str, float | None]:
     if key == "goal":
         return str(value).strip()
     if key == "training_days":
@@ -557,6 +607,8 @@ def _validate(key: str, value):
             raise ValueError("training_days must be a list of day names")
         return [str(d).strip() for d in value if str(d).strip()]
     if key == "session_minutes":
+        if not isinstance(value, (str, int, float)):
+            raise ValueError("session_minutes must be a whole number")
         minutes = int(value)
         if minutes <= 0:
             raise ValueError("session_minutes must be positive")
@@ -579,14 +631,14 @@ def _validate(key: str, value):
 
 
 # --- curated fact helpers ---------------------------------------------------------------------------
-def _enum(name: str, value, allowed: tuple[str, ...]) -> str:
+def _enum(name: str, value: object, allowed: tuple[str, ...]) -> str:
     clean = str(value if value is not None else "").strip().lower()
     if clean not in allowed:
         raise ValueError(f"{name} must be one of {', '.join(allowed)} (got {value!r}).")
     return clean
 
 
-def _clean_fact(item: dict) -> dict:
+def _clean_fact(item: JsonObject) -> CleanFact:
     """Apply every single-write validation rule; raise ValueError with a caller-facing message."""
     text = item.get("text")
     if text is not None and not isinstance(text, str):
@@ -635,22 +687,22 @@ def _clean_fact(item: dict) -> dict:
             "supersedes": supersedes, "expires_days": days, "source": source}
 
 
-def _expired(row, now_iso: str) -> bool:
+def _expired(row: sqlite3.Row, now_iso: str) -> bool:
     return row["expires_at"] is not None and row["expires_at"] <= now_iso
 
 
-def _is_active(row, now_iso: str) -> bool:
+def _is_active(row: sqlite3.Row, now_iso: str) -> bool:
     return (row["superseded_by"] is None and row["archived_at"] is None and not row["legacy"]
             and not _expired(row, now_iso))
 
 
-def _legacy_pending(row, now_iso: str) -> bool:
+def _legacy_pending(row: sqlite3.Row, now_iso: str) -> bool:
     """A migrated legacy fact nobody has superseded or dismissed yet (and that hasn't expired)."""
     return (bool(row["legacy"]) and row["superseded_by"] is None and row["archived_at"] is None
             and not _expired(row, now_iso))
 
 
-def _why_archived(row, now_iso: str) -> str:
+def _why_archived(row: sqlite3.Row, now_iso: str) -> str:
     if row["superseded_by"] is not None:
         return f"superseded by #{row['superseded_by']}"
     if row["archived_at"] is not None:
@@ -660,7 +712,7 @@ def _why_archived(row, now_iso: str) -> str:
     return "legacy"
 
 
-def _fact_dict(row, now_iso: str) -> dict:
+def _fact_dict(row: sqlite3.Row, now_iso: str) -> JsonObject:
     return {"id": row["id"], "text": row["text"], "kind": row["kind"], "severity": row["severity"],
             "category": row["category"], "scope": row["scope"], "supersedes": json.loads(row["supersedes_json"]),
             "supersededBy": row["superseded_by"], "status": "active" if _is_active(row, now_iso) else "archived",
@@ -668,7 +720,7 @@ def _fact_dict(row, now_iso: str) -> dict:
             "archivedAt": row["archived_at"], "legacy": bool(row["legacy"])}
 
 
-def _read_item(row) -> dict:
+def _read_item(row: sqlite3.Row) -> JsonObject:
     """The compact shape planning reads return (every item is active, its kind is its group)."""
     item = {"id": row["id"], "text": row["text"], "category": row["category"]}
     if row["severity"]:
@@ -712,9 +764,9 @@ _UNIT_AFTER = re.compile(r" ?(?:(?:m|km|mi|cal|kcal|kj|lb|lbs|kg|s|sec|min|reps|
 _WORD = re.compile(r"[a-z]+(?:'[a-z]+)?")
 
 
-def _numbers(text: str) -> collections.Counter:
+def _numbers(text: str) -> collections.Counter[str]:
     """The numbers in a text as a multiset, ignoring 4-digit years (1900-2100)."""
-    found = collections.Counter()
+    found: collections.Counter[str] = collections.Counter()
     lower = text.lower()
     for match in _NUMBER.finditer(lower):
         token = match.group()
@@ -731,7 +783,10 @@ def _number_difference(a: str, b: str) -> str | None:
     only_a, only_b = na - nb, nb - na
     if not only_a and not only_b:
         return None
-    show = lambda nums: ", ".join(sorted(nums.elements(), key=float)) or "none"  # noqa: E731
+
+    def show(nums: collections.Counter[str]) -> str:
+        return ", ".join(sorted(nums.elements(), key=float)) or "none"
+
     return f"{show(only_a)} vs {show(only_b)}"
 
 
@@ -753,7 +808,7 @@ def _label(kind: str, severity: str | None) -> str:
     return "an observation" if kind == "observation" else f"a {kind}"
 
 
-def _differences(existing: dict, new: dict) -> list[str]:
+def _differences(existing: JsonObject, new: CleanFact) -> list[str]:
     """What separates a near-match from the fact being saved (so an upgrade isn't mistaken for a repeat)."""
     diffs = []
     ref = f"existing #{existing['id']}"
@@ -774,7 +829,7 @@ def _differences(existing: dict, new: dict) -> list[str]:
     return diffs
 
 
-def find_conflicts(facts: list[dict]) -> list[dict]:
+def find_conflicts(facts: list[JsonObject]) -> list[JsonObject]:
     """Pairs of active facts in the same category (and not scoped to different contexts) that share most
     of their terms (Jaccard >= 0.5) but differ on a number (years ignored) or on exactly one being negated.
     Both ids and texts are surfaced; neither is picked."""

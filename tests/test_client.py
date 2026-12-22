@@ -5,7 +5,13 @@ import unittest
 from unittest import mock
 
 from speediance_mcp.speediance.client import (
-    AuthExpired, LoginFailed, NotFound, Rejected, ServerError, SpeedianceClient, WrongNamespace,
+    AuthExpired,
+    LoginFailed,
+    NotFound,
+    Rejected,
+    ServerError,
+    SpeedianceClient,
+    WrongNamespace,
 )
 from tests.helpers import CREDS, FakeSpeediance, api_error
 
@@ -224,6 +230,7 @@ class TestCredentialReloadAndRelogin(unittest.TestCase):
 class TestTimezoneHeader(unittest.TestCase):
     def test_non_ascii_zone_name_falls_back_to_gmt(self):
         from unittest import mock
+
         from speediance_mcp.speediance import client as client_mod
         with mock.patch.dict(client_mod.os.environ, {}, clear=False) as env, \
                 mock.patch.object(client_mod.time, "tzname", ("Mitteleuropäische Zeit", "Mitteleuropäische Sommerzeit")):
@@ -234,18 +241,21 @@ class TestTimezoneHeader(unittest.TestCase):
 
     def test_non_ascii_tz_env_falls_back_to_gmt(self):
         from unittest import mock
+
         from speediance_mcp.speediance import client as client_mod
         with mock.patch.dict(client_mod.os.environ, {"TZ": "Europe/Zürich"}):
             self.assertEqual(client_mod._tz_headers()["Timezone"], "GMT")
 
     def test_ascii_zone_name_is_kept(self):
         from unittest import mock
+
         from speediance_mcp.speediance import client as client_mod
         with mock.patch.dict(client_mod.os.environ, {"TZ": "Europe/Berlin"}):
             self.assertEqual(client_mod._tz_headers()["Timezone"], "Europe/Berlin")
 
     def test_request_succeeds_with_a_localized_windows_zone_name(self):
         from unittest import mock
+
         from speediance_mcp.speediance import client as client_mod
         fake = FakeSpeediance({("GET", PROFILE): {"appUserId": 1001}})
         client = SpeedianceClient(CREDS, transport=fake.transport(), min_interval=0)
@@ -303,7 +313,7 @@ class TestLoginClientType(unittest.TestCase):
             return api_error(91, "Login expired") if calls["n"] == 1 else {"appUserId": 1001}
 
         creds = dataclasses.replace(CREDS, password="secret", client_type="nano")
-        routes = dict(self.ROUTES); routes[("GET", PROFILE)] = profile
+        routes = {**self.ROUTES, ("GET", PROFILE): profile}
         client, fake = self.make(routes, creds)
         client.get(PROFILE)
         self.assertEqual(set(self.login_headers(fake)), {("NANO", "1")})
@@ -316,7 +326,7 @@ class TestLoginClientType(unittest.TestCase):
             return api_error(90, "offline") if calls["n"] == 1 else {"appUserId": 1001}
 
         creds = dataclasses.replace(CREDS, password="secret", client_type="bike")
-        routes = dict(self.ROUTES); routes[("GET", PROFILE)] = profile
+        routes = {**self.ROUTES, ("GET", PROFILE): profile}
         client, fake = self.make(routes, creds)
         self.assertEqual(client.get(PROFILE), {"appUserId": 1001})
         self.assertEqual(len(fake.calls("POST", BYPASS)), 1)
@@ -326,7 +336,7 @@ class TestLoginClientType(unittest.TestCase):
         # again (and it would sign us out back): report it instead of logging in.
         for client_type in ("phone", "gym-monster"):
             creds = dataclasses.replace(CREDS, password="secret", client_type=client_type)
-            routes = dict(self.ROUTES); routes[("GET", PROFILE)] = api_error(90, "offline")
+            routes = {**self.ROUTES, ("GET", PROFILE): api_error(90, "offline")}
             client, fake = self.make(routes, creds)
             with self.assertRaises(AuthExpired) as cm:
                 client.get(PROFILE)
@@ -345,7 +355,7 @@ class TestLoginClientType(unittest.TestCase):
 
         creds = dataclasses.replace(CREDS, password="secret", client_type="phone", token="tok-1")
         disk = dataclasses.replace(creds, token="tok-2")
-        routes = dict(self.ROUTES); routes[("GET", PROFILE)] = profile
+        routes = {**self.ROUTES, ("GET", PROFILE): profile}
         client, fake = self.make(routes, creds, reload_credentials=lambda: disk)
         self.assertEqual(client.get(PROFILE), {"appUserId": 1001})
         self.assertEqual(client.creds.token, "tok-2")
@@ -353,7 +363,7 @@ class TestLoginClientType(unittest.TestCase):
 
     def test_code_90_on_the_phone_slot_with_no_newer_disk_token_still_fails(self):
         creds = dataclasses.replace(CREDS, password="secret", client_type="phone", token="tok-1")
-        routes = dict(self.ROUTES); routes[("GET", PROFILE)] = api_error(90, "offline")
+        routes = {**self.ROUTES, ("GET", PROFILE): api_error(90, "offline")}
         client, fake = self.make(routes, creds, reload_credentials=lambda: creds)  # nothing newer
         with self.assertRaises(AuthExpired):
             client.get(PROFILE)

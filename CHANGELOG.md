@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Custom workouts reject ambiguous codes and IDs, check the account and device throughout each
+  change and verify results against the template list or calendar. Writes are never replayed
+  automatically after an authentication error.
+- Added `get_rep_analysis`, `get_velocity_loss` and `get_strength_balance` for per-cable measurements
+  and comparisons across sets and sessions.
+- Added opt-in `get_training_load_trend` and `get_strength_assessment` reports with daily load
+  targets and an optional comparison to recent strength estimates.
+- Added `get_weekly_training_summary` for comparing training days, minutes and volume over up to 52 weeks.
+- The package now ships Python type information. CI checks the source with strict mypy and runs Ruff.
+- Invalid report responses and unusable exercise statistics pages now raise errors. The exercise
+  library refreshes malformed cache entries.
+
 - New builds require Python 3.13 or newer; Python 3.10–3.12 are no longer supported.
   CI tests the three latest stable CPython series: 3.13, 3.14 and 3.15.
 

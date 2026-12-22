@@ -96,7 +96,26 @@ class TestCalendarTools(unittest.TestCase):
         self.assertEqual(len(fake.calls("POST", "/api/app/courseReservation")), 1)
 
     def test_schedule_and_unschedule(self):
-        app, fake = make_app(self)
+        bookings = set()
+        code = "a" * 24
+
+        def reserve(request):
+            body = json.loads(request.content)
+            if body["status"]:
+                bookings.add(body["thatDay"])
+            else:
+                bookings.discard(body["thatDay"])
+            return True
+
+        def month(_):
+            return [{"date": date, "trainingPlanList": [
+                {"type": 3, "templateId": 9001, "code": code, "isReservation": True, "isFinish": 0},
+            ]} for date in sorted(bookings)]
+
+        routes = fx.standard_routes()
+        routes.update({("POST", fx.RESERVE_PATH): reserve,
+                       ("GET", "/api/app/v5/trainingCalendar/monthNew"): month})
+        app, fake = make_app(self, routes)
         got = calendar.schedule_workout(app, "2026-09-01", "a" * 24)
         self.assertEqual((got["scheduled"], got["name"]), (True, "Pull Day"))
         calendar.unschedule_workout(app, "2026-09-01", "a" * 24)

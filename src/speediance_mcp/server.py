@@ -6,12 +6,25 @@ import functools
 import inspect
 import logging
 import typing
+from collections.abc import Callable, Iterable, Mapping
+from typing import Any, Concatenate
 
 from mcp.server.mcpserver import MCPServer
 
 from . import __version__
-from .tools import (account, calendar, coaching, exercises, health, memory_tools, offmachine, sessions,
-                    workouts)
+from .tools import (
+    account,
+    calendar,
+    coaching,
+    exercises,
+    health,
+    memory_tools,
+    offmachine,
+    performance,
+    sessions,
+    workouts,
+)
+from .tools.context import App
 from .tools.errors import translate
 
 INSTRUCTIONS = """\
@@ -74,9 +87,18 @@ OFF-MACHINE TRAINING — work done away from the Gym Monster (hotel gyms, free w
 UNITS — every weight is already in the account's displayUnit. Never convert.
 """
 
-TOOLS = (
+type Tool = Callable[Concatenate[App, ...], Mapping[str, object]]
+
+STRUCTURED_TOOLS: tuple[Tool, ...] = (
+    sessions.get_weekly_training_summary,
+    performance.get_rep_analysis, performance.get_velocity_loss, performance.get_strength_balance,
+    health.get_training_load_trend, health.get_strength_assessment,
+)
+
+TOOLS: tuple[Tool, ...] = (
     account.check_connection,
     sessions.get_calendar, sessions.get_session_detail, sessions.get_heart_rate, sessions.get_training_stats,
+    *STRUCTURED_TOOLS,
     coaching.get_athlete_snapshot, coaching.get_strength_profile, coaching.compare_sessions, coaching.suggest_load,
     coaching.get_muscle_balance,
     health.get_recovery, health.get_readiness_trend, health.get_body_metrics,
@@ -92,14 +114,14 @@ TOOLS = (
 )
 
 
-def bind(fn, app):
+def bind[**P, R](fn: Callable[Concatenate[App, P], R], app: App) -> Callable[P, R]:
     """Expose `fn(app, **kwargs)` as a tool without its `app` parameter; translate errors."""
     signature = inspect.signature(fn)
 
     @functools.wraps(fn)
-    def wrapper(**kwargs):
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
         try:
-            return fn(app, **kwargs)
+            return fn(app, *args, **kwargs)
         except Exception as exc:
             raise translate(exc, app) from exc
 
@@ -107,22 +129,24 @@ def bind(fn, app):
     # Annotated[..., Field(strict=True)] survive being re-homed on this wrapper.
     hints = typing.get_type_hints(fn, include_extras=True)
     params = [p.replace(annotation=hints.get(p.name, p.annotation)) for p in list(signature.parameters.values())[1:]]
-    wrapper.__signature__ = signature.replace(parameters=params,
-                                              return_annotation=hints.get("return", signature.return_annotation))
+    public = signature.replace(parameters=params, return_annotation=hints.get("return", signature.return_annotation))
+    setattr(wrapper, "__signature__", public)
     wrapper.__annotations__ = {k: v for k, v in hints.items() if k != "app"}
     del wrapper.__wrapped__
     return wrapper
 
 
-def build_server(app, *, allowed_tools=None, **mcp_kwargs) -> MCPServer:
+def build_server(app: App, *, allowed_tools: Iterable[str] | None = None, **mcp_kwargs: Any) -> MCPServer[object]:
     # Keep per-request URLs (and their query strings) out of the MCP client's logs.
     logging.getLogger("httpx2").setLevel(logging.WARNING)
     selected = None if allowed_tools is None else frozenset(allowed_tools)
     if selected is not None and (not selected or selected - {fn.__name__ for fn in TOOLS}):
         raise ValueError("Tool allowlist must contain at least one tool and only supported tool names.")
     instructions = INSTRUCTIONS if selected is None else "Only use the Speediance tools exposed by this instance."
-    server = MCPServer(name="speediance", instructions=instructions, version=__version__, **mcp_kwargs)
+    server: MCPServer[object] = MCPServer(name="speediance", instructions=instructions, version=__version__, **mcp_kwargs)
     for fn in TOOLS:
         if selected is None or fn.__name__ in selected:
-            server.tool()(bind(fn, app))
+            # Adding type hints would otherwise change legacy JSON text replies into
+            # structured results. Opt in only for tools introduced with an output schema.
+            server.tool(structured_output=fn in STRUCTURED_TOOLS)(bind(fn, app))
     return server

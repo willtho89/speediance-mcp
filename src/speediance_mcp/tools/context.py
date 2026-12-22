@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import datetime as dt
 import threading
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
+from typing import Literal
 
+from httpx2 import BaseTransport
 from mcp.server.mcpserver.exceptions import ToolError
 
 from ..config import Credentials, load_credentials, save_credentials
@@ -23,8 +25,15 @@ LOGIN_HINTS = {
 
 
 class App:
-    def __init__(self, home: Path | None = None, *, mode: str = "local", transport=None,
-                 min_interval: float = 1.0, today: Callable[[], dt.date] | None = None):
+    def __init__(
+        self,
+        home: Path | None = None,
+        *,
+        mode: Literal["local", "remote"] = "local",
+        transport: BaseTransport | None = None,
+        min_interval: float = 1.0,
+        today: Callable[[], dt.date] | None = None,
+    ) -> None:
         self.home = Path(home) if home else data_dir()
         self.mode = mode
         self._transport = transport

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from speediance_mcp.speediance import routes
 from speediance_mcp.speediance.api import SessionNotFound, SpeedianceAPI
-from speediance_mcp.speediance.client import SpeedianceClient
+from speediance_mcp.speediance.client import SpeedianceClient, SpeedianceError
 from tests import fixtures as fx
 from tests.helpers import CREDS, FakeSpeediance, api_error
 
@@ -61,6 +61,34 @@ class TestAPI(unittest.TestCase):
         if clock:
             kwargs["clock"] = clock
         return SpeedianceAPI(client, Path(tmp.name), **kwargs), fake, Path(tmp.name)
+
+    def test_library_discards_malformed_cache_even_when_fresh(self):
+        api, fake, home = self.make(clock=lambda: 1000.0)
+        cache = home / "library-Global-1.json"
+        for items in ({"id": 123}, [None], ["not a movement"]):
+            with self.subTest(items=items):
+                cache.write_text(json.dumps({"fetched_at": 999, "items": items}), encoding="utf-8")
+                library = api.library()
+                self.assertEqual(len(library), 7)
+                self.assertEqual(json.loads(cache.read_text(encoding="utf-8"))["items"], library)
+        self.assertEqual(len(fake.calls("GET", "/api/app/actionLibraryTab/list")), 3)
+
+    def test_unexpected_report_shapes_cannot_look_like_a_rest_week(self):
+        for path, invalid, fetch in (
+            (fx.HISTORY_PATH, {"error": "no data"}, "history"),
+            ("/api/mobile/v2/report/userTrainingDataStat", [1], "range_stats"),
+        ):
+            with self.subTest(fetch=fetch):
+                api, _, _ = self.make({("GET", path): invalid})
+                with self.assertRaises(SpeedianceError):
+                    getattr(api, fetch)("2026-08-01", "2026-08-07")
+
+    def test_exercise_stats_stop_when_a_full_page_has_no_usable_rows(self):
+        pages = iter([[None] * 50, []])
+        api, fake, _ = self.make({("GET", fx.STATS_PATH): lambda request: next(pages)})
+        with self.assertRaises(SpeedianceError):
+            api.exercise_stats(321)
+        self.assertEqual(len(fake.requests), 1)
 
     def test_history_passes_dates(self):
         api, fake, _ = self.make()
@@ -121,6 +149,21 @@ class TestAPI(unittest.TestCase):
         self.assertEqual(len(fake.calls("GET", "/api/app/actionLibraryTab/list")), 1)
         cached = json.loads(next(home.glob("library-*.json")).read_text(encoding="utf-8"))
         self.assertEqual(len(cached["items"]), 7)
+
+    def test_library_joins_tab_ids_across_numeric_wire_types(self):
+        tab_path = "/api/app/actionLibraryTab/list"
+        groups_path = "/api/app/actionLibraryGroup/trainingPartGroup"
+        batch_path = "/api/app/actionLibraryGroup/list"
+        api, fake, _ = self.make({
+            ("GET", tab_path): [{"id": 1, "name": "Training"}],
+            ("GET", groups_path): [{"actionLibraryGroupList": [{"id": 321}, {"id": "321"}, {"id": True}]}],
+            ("GET", batch_path): [{"id": "321", "title": "Row"}, {"title": "Partial"}],
+        })
+        row, partial = api.library()
+        self.assertEqual(row["tabName"], "Training")
+        self.assertEqual(partial["title"], "Partial")
+        (request,) = fake.calls("GET", batch_path)
+        self.assertEqual(request.url.params.get_list("ids"), ["321"])
 
     def test_stale_library_cache_is_refetched(self):
         now = {"t": 0.0}

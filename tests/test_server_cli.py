@@ -20,11 +20,17 @@ from speediance_mcp.speediance.client import SpeedianceClient
 from tests import fixtures as fx
 from tests.helpers import CREDS, FakeSpeediance, api_error, make_app
 
+STRUCTURED_TOOLS = {
+    "get_weekly_training_summary", "get_rep_analysis", "get_strength_balance", "get_velocity_loss",
+    "get_training_load_trend", "get_strength_assessment",
+}
+
 EXPECTED_TOOLS = {
     "check_connection", "get_calendar", "get_session_detail", "get_exercise_history", "get_athlete_snapshot",
     "get_strength_profile", "list_exercises", "mark_exercise", "list_my_workouts", "get_workout",
     "create_workout", "update_workout", "delete_workout", "schedule_workout", "suggest_load",
     "get_preferences", "set_preferences", "remember_fact", "forget_fact", "list_facts", "import_facts",
+    *STRUCTURED_TOOLS,
     "unschedule_workout", "get_training_stats", "compare_sessions", "browse_programs", "get_exercise",
     "list_accessories", "get_heart_rate", "get_muscle_balance",
     "log_off_machine_workout", "get_off_machine_log", "delete_off_machine_day", "get_planned_session",
@@ -41,6 +47,36 @@ class TestServer(unittest.TestCase):
         detail = next(t for t in tools if t.name == "get_session_detail")
         schema = detail.input_schema if hasattr(detail, "input_schema") else detail.inputSchema
         self.assertEqual(set(schema["properties"]), {"training_id", "type"})
+
+    def test_typing_preserves_the_original_tools_wire_format(self):
+        app, _ = make_app(self)
+        tools = asyncio.run(build_server(app).list_tools())
+        structured = {tool.name for tool in tools if tool.output_schema is not None}
+        self.assertEqual(structured, STRUCTURED_TOOLS)
+        for tool in tools:
+            with self.subTest(tool=tool.name):
+                self.assertNotIn("app", tool.input_schema["properties"])
+
+    def test_training_tools_through_an_explicit_allowlist(self):
+        routes = fx.standard_routes()
+        routes["GET", "/api/app/strengthScore/summary"] = {"back": {"score": 70}}
+        routes["GET", "/api/mobile/userHealth/trainingLoad/dateRange"] = []
+        app, fake = make_app(self, routes)
+        cases = {
+            "get_rep_analysis": ({"training_id": 5001}, "exercises"),
+            "get_velocity_loss": ({"training_id": 5001}, "exercises"),
+            "get_strength_balance": ({"days": 28}, "comparisons"),
+            "get_training_load_trend": ({"days": 7}, "days"),
+            "get_strength_assessment": ({}, "regions"),
+        }
+        server = build_server(app, allowed_tools=cases)
+        self.assertEqual({t.name for t in asyncio.run(server.list_tools())}, set(cases))
+        for tool, (args, field) in cases.items():
+            with self.subTest(tool=tool):
+                result = asyncio.run(server.call_tool(tool, args))
+                self.assertIn(field, result.structured_content)
+                self.assertEqual(result.structured_content, json.loads(result.content[0].text))
+        self.assertTrue(all(r.method == "GET" for r in fake.requests))
 
     def test_instructions_cover_the_curated_facts(self):
         from speediance_mcp.server import INSTRUCTIONS
@@ -247,7 +283,7 @@ class TestCLI(unittest.TestCase):
         # X-Forwarded-For from arbitrary network peers, or a remote attacker could forge either
         # header and dodge the lockout.
         save_credentials(CREDS, self.home)
-        with mock.patch("uvicorn.run") as run:
+        with mock.patch("speediance_mcp.remote.build_remote_app"), mock.patch("uvicorn.run") as run:
             code, _, _ = self.run_cli("serve", "--http", "--public-url", "https://mcp.example.com")
         self.assertEqual(code, 0)
         run.assert_called_once()

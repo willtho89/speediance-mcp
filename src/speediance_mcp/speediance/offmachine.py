@@ -18,23 +18,26 @@ came from. Nothing here may pass off-machine work off as machine data.
 
 from __future__ import annotations
 
+from ..models import Exercise, JsonObject, OffMachineSet, SetLog
+from .parsing import summarize_sets
+
 SOURCE = "offmachine"
 
 
-def _grouped(sets: list[dict]) -> dict:
+def _grouped(sets: list[OffMachineSet]) -> dict[tuple[int | None, str], list[OffMachineSet]]:
     """Sets grouped by movement, first-seen order preserved.
 
     Keyed on (groupId, lowercased name): the same movement logged twice in a day collects
     into one exercise, while two different movements that both lack a group id stay apart.
     """
-    grouped: dict[tuple, list[dict]] = {}
+    grouped: dict[tuple[int | None, str], list[OffMachineSet]] = {}
     for row in sets or []:
         key = (row.get("groupId"), str(row.get("name") or "").strip().lower())
         grouped.setdefault(key, []).append(row)
     return grouped
 
 
-def _entry(row: dict, index: int) -> dict:
+def _entry(row: OffMachineSet, index: int) -> SetLog:
     """One set in the parsed-setLog shape."""
     return {
         "setIndex": index,
@@ -49,7 +52,7 @@ def _entry(row: dict, index: int) -> dict:
     }
 
 
-def as_exercises(sets: list[dict]) -> list[dict]:
+def as_exercises(sets: list[OffMachineSet]) -> list[Exercise]:
     """Off-machine sets -> parsed exercises, ready for muscles.attribute or a detail reply.
 
     A movement with no Speediance equivalent keeps groupId None: attribute() then reports
@@ -59,42 +62,27 @@ def as_exercises(sets: list[dict]) -> list[dict]:
     Volume is reps x load, the same definition the machine's own parsing uses, so the two
     are comparable and can be summed.
     """
-    out = []
+    out: list[Exercise] = []
     for (group_id, _), rows in _grouped(sets).items():
         ordered = sorted(rows, key=lambda r: (r.get("setIndex") or 0, r.get("id") or 0))
         entries = [_entry(r, i) for i, r in enumerate(ordered, 1)]
-        weights = [e["weight"] for e in entries if e["weight"] is not None]
-        volume = sum((e["reps"] or 0) * (e["weight"] or 0) for e in entries)
-        notes = [r["note"] for r in ordered if r.get("note")]
-        out.append({
-            "name": ordered[0].get("name") or "Exercise",
-            "groupId": group_id,
-            "kind": "reps",
-            "sets": len(entries),
-            "skippedSets": 0,
-            "reps": [e["reps"] for e in entries],
-            "weights": weights,
-            "setLog": entries,
-            "topWeight": max(weights) if weights else None,
-            "volume": round(volume, 1),
-            "avgLoad": round(sum(weights) / len(weights), 1) if weights else None,
-            "avgLoadEstimated": False,
-            "source": SOURCE,
-            "location": ordered[0].get("location") or "",
-            "notes": notes,
-        })
+        exercise = summarize_sets(ordered[0].get("name") or "Exercise", group_id, "reps", entries)
+        exercise["source"] = SOURCE
+        exercise["location"] = ordered[0].get("location") or ""
+        exercise["notes"] = [r["note"] for r in ordered if r.get("note")]
+        out.append(exercise)
     return out
 
 
-def sessions(sets: list[dict]) -> list[dict]:
+def sessions(sets: list[OffMachineSet]) -> list[JsonObject]:
     """One summary per day that has off-machine sets, newest first.
 
     Duration and calories are deliberately absent: Speediance's own manual record holds
     those, and inventing a second answer would put two numbers on one workout.
     """
-    by_day: dict[str, list[dict]] = {}
+    by_day: dict[str, list[OffMachineSet]] = {}
     for row in sets or []:
-        by_day.setdefault(row.get("day"), []).append(row)
+        by_day.setdefault(row["day"], []).append(row)
     out = []
     for day in sorted(by_day, reverse=True):
         rows = by_day[day]

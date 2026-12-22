@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from ..models import JsonObject
 from ..speediance.client import AuthExpired, LoginFailed
+from .context import App
 
 
-def check_connection(app) -> dict:
+def check_connection(app: App) -> JsonObject:
     """Verify the Speediance login is live. Call this FIRST in a session, before any other tool,
     and stop if it reports connected:false — relay its message (the user must sign in again).
     A merely expired token is renewed silently when the password was remembered."""

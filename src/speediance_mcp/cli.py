@@ -8,14 +8,20 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .config import clear_credentials, load_credentials, save_credentials
+from .config import Credentials, clear_credentials, load_credentials, save_credentials
 from .paths import data_dir
 from .speediance.api import SpeedianceAPI
-from .speediance.client import (CLIENT_TYPES, DEFAULT_CLIENT_TYPE, SUPPORTED_LANGUAGES,
-                                SpeedianceClient, SpeedianceError, resolve_language)
+from .speediance.client import (
+    CLIENT_TYPES,
+    DEFAULT_CLIENT_TYPE,
+    SUPPORTED_LANGUAGES,
+    SpeedianceClient,
+    SpeedianceError,
+    resolve_language,
+)
 
 
-def _make_client(creds, region):
+def _make_client(creds: Credentials | None, region: str) -> SpeedianceClient:
     return SpeedianceClient(creds, region=region)
 
 
@@ -60,7 +66,7 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv=None) -> int:
+def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     command = args.command or "serve"
     if command == "serve":
@@ -74,7 +80,7 @@ def main(argv=None) -> int:
     return _status()
 
 
-def _serve(args) -> int:
+def _serve(args: argparse.Namespace) -> int:
     from .tools.context import App
     allowlist = getattr(args, "tool_allowlist", None)
     try:
@@ -119,7 +125,7 @@ def _serve(args) -> int:
     return 0
 
 
-def _login(args) -> int:
+def _login(args: argparse.Namespace) -> int:
     try:
         email = (args.email or input("Speediance email: ")).strip()
         password = getpass.getpass("Password: ")
@@ -130,9 +136,10 @@ def _login(args) -> int:
     known = load_credentials()
     remember = args.remember
     client = _make_client(None, args.region)
-    same_account = known is not None and known.email.lower() == email.lower()
-    unit = args.unit or (known.unit if same_account else None)
-    language = args.language or (known.language if same_account else None)
+    if known is not None and known.email.lower() != email.lower():
+        known = None
+    unit = args.unit or (known.unit if known else None)
+    language = args.language or (known.language if known else None)
     try:
         creds = client.login(email, password, remember=remember, device_type=args.device_type,
                              client_type=args.client_type, unit=unit, language=language)

@@ -33,6 +33,7 @@ def main():
         wheel, = dist.glob("*.whl")
         sdist, = dist.glob("*.tar.gz")
         expected = {p.relative_to(project / "src").as_posix() for p in (project / "src/speediance_mcp").rglob("*.py")}
+        expected.add("speediance_mcp/py.typed")
         with zipfile.ZipFile(wheel) as archive:
             code = set()
             for name in archive.namelist():

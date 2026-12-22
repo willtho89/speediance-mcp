@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import dataclasses
 import unittest
 
 from mcp.server.mcpserver.exceptions import ToolError
@@ -8,7 +7,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from speediance_mcp.speediance.api import SessionNotFound
 from speediance_mcp.tools import account, coaching, sessions
 from tests import fixtures as fx
-from tests.helpers import CREDS, api_error, make_app
+from tests.helpers import api_error, make_app
 
 
 class TestCheckConnection(unittest.TestCase):

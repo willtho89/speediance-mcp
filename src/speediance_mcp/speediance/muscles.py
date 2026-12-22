@@ -18,6 +18,24 @@ Two things are deliberate and must stay visible to whoever reads the numbers:
 
 from __future__ import annotations
 
+from typing import TypedDict
+
+from ..models import Exercise, JsonObject
+
+
+class MuscleGroups(TypedDict):
+    main: list[str]
+    assist: list[str]
+    part: str | None
+
+
+class MuscleVolume(TypedDict):
+    byMuscle: dict[str, float]
+    byBodyPart: dict[str, float]
+    unweightedExercises: int
+    exercisesNotInLibrary: list[str]
+
+
 MAIN_SHARE = 1.0
 ASSIST_SHARE = 0.5
 
@@ -34,16 +52,16 @@ UPPER_MUSCLES = PUSH_MUSCLES | PULL_MUSCLES
 LOWER_MUSCLES = {"glutes", "quads", "hamstrings", "calves", "adductors"}
 
 
-def _key(name) -> str:
+def _key(name: object) -> str:
     return str(name or "").strip().lower()
 
 
-def muscle_index(library: list[dict]) -> dict[int, dict]:
+def muscle_index(library: list[JsonObject]) -> dict[int, MuscleGroups]:
     """groupId -> {'main': [names], 'assist': [names], 'part': body-part name}.
 
     Built from the cached exercise catalog, so it costs no API calls.
     """
-    index: dict[int, dict] = {}
+    index: dict[int, MuscleGroups] = {}
     for raw in library or []:
         group_id = raw.get("id")
         if group_id is None:
@@ -55,12 +73,12 @@ def muscle_index(library: list[dict]) -> dict[int, dict]:
         index[int(group_id)] = {
             "main": main,
             "assist": [a for a in assist if a not in main],
-            "part": BODY_PARTS.get(raw.get("trainingPartId2")),
+            "part": BODY_PARTS.get(raw.get("trainingPartId2", 0)),
         }
     return index
 
 
-def attribute(exercises: list[dict], index: dict[int, dict]) -> dict:
+def attribute(exercises: list[Exercise], index: dict[int, MuscleGroups]) -> MuscleVolume:
     """Spread each exercise's volume over the muscles it works.
 
     `exercises` are parsed session exercises: each needs `groupId` and `volume`.
@@ -72,7 +90,8 @@ def attribute(exercises: list[dict], index: dict[int, dict]) -> dict:
     unweighted = 0
     for exercise in exercises or []:
         volume = float(exercise.get("volume") or 0)
-        entry = index.get(int(exercise["groupId"])) if exercise.get("groupId") is not None else None
+        group_id = exercise.get("groupId")
+        entry = index.get(int(group_id)) if group_id is not None else None
         if entry is None:
             name = exercise.get("name")
             if name and name not in unknown:
@@ -104,7 +123,7 @@ def _ratio(left: float, right: float) -> float | None:
     return round(left / right, 2)
 
 
-def ratios(by_muscle: dict[str, float]) -> dict:
+def ratios(by_muscle: dict[str, float]) -> dict[str, float | None]:
     """Push:pull and upper:lower, with the volumes they were computed from."""
     push, pull = _sum(by_muscle, PUSH_MUSCLES), _sum(by_muscle, PULL_MUSCLES)
     upper, lower = _sum(by_muscle, UPPER_MUSCLES), _sum(by_muscle, LOWER_MUSCLES)
@@ -114,7 +133,7 @@ def ratios(by_muscle: dict[str, float]) -> dict:
     }
 
 
-def untrained(by_muscle: dict[str, float], index: dict[int, dict]) -> list[str]:
+def untrained(by_muscle: dict[str, float], index: dict[int, MuscleGroups]) -> list[str]:
     """Muscles the library knows about that took no volume in the window.
 
     "Full Body" is excluded: it is a filing category, not a muscle someone can skip.

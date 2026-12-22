@@ -5,37 +5,57 @@ from typing import Annotated
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
-from ..library import accessory_names, summarize_exercise, variant_id
+from ..library import accessory_names, exercise_group_id, summarize_exercise, variant_id
+from ..models import JsonObject, LibraryExercise
 from ..speediance.api import PLAN_CALENDAR_TYPES, InvalidCoursePlan, PlanNotFound
-from ..speediance.client import Rejected
+from ..speediance.client import AuthExpired, Rejected, SpeedianceError
 from ..speediance.course import course_actions, group_id, read_course
 from ..speediance.writes import (
-    build_template, matches_prescription, mode_name, preserve_action, read_template, rm_preset_for, rounded_loads,
-    sets_for_kind, stored_actions, stored_number, validate_sets, verify,
+    WorkoutMovement,
+    build_template,
+    matches_prescription,
+    mode_name,
+    preserve_action,
+    read_template,
+    rm_preset_for,
+    rounded_loads,
+    sets_for_kind,
+    stored_actions,
+    stored_number,
+    validate_sets,
+    verify,
 )
-from ._common import resolve_group
+from ._common import require_group_id, resolve_group
+from ._template_identity import (
+    CHECK_BEFORE_RETRY,
+    REFRESH_TEMPLATES,
+    TemplateHandle,
+    TemplateRow,
+    identity_is_unique,
+    matching_device,
+    pin_template_scope,
+    positive_id,
+    select_template,
+    template_pair,
+    template_rows,
+    template_write_error,
+    valid_code,
+)
+from .context import App
 
 MAX_NAME = 60
 
 
-def _row_by_code(app, handle) -> dict:
-    """A template by its `code` (preferred — it survives edits) or its current numeric id."""
-    key = str(handle if handle is not None else "").strip()
-    for row in app.api.templates():
-        if row.get("code") == key or str(row.get("id")) == key:
-            return row
-    raise ToolError(f"No workout template {key!r}. Call list_my_workouts for current codes.")
-
-
-def _by_variant(app) -> dict:
+def _by_variant(app: App) -> dict[int, JsonObject]:
     out = {}
     for raw in app.api.library():
         for variant in raw.get("actionLibraryList") or []:
-            out[variant.get("id")] = raw
+            if "id" in variant:
+                out[variant["id"]] = raw
     return out
 
 
-def list_my_workouts(app) -> dict:
+def list_my_workouts(app: App) -> JsonObject:
     """The user's saved custom workout templates. Use a template's `code` with get_workout,
     update_workout, delete_workout or schedule_workout."""
     rows = app.api.templates()
@@ -47,23 +67,25 @@ def list_my_workouts(app) -> dict:
                     "never delete one without asking the user."}
 
 
-def get_workout(app, code: str) -> dict:
+def get_workout(app: App, code: str) -> JsonObject:
     """A template's full prescription: exercises in order, each set's reps (or seconds), weight,
     Vita level, side, rest and mode (standard, chain or eccentric; an unknown code stays numeric).
     Weights are in displayUnit. Customize (-1) uses direct weights; positive presets may resolve
     their own loads; a supported RM prescription has per-set rm and the exercise's rm_preset.
     Chain and eccentric overload amounts are not available in the template."""
-    row = _row_by_code(app, code)
+    row = select_template(app, code)
     detail = app.api.template(row["code"])
-    if not detail:
-        raise ToolError(f"Speediance returned no detail for template {code!r}.")
+    problems = _detail_identity_problems(detail, row, app.api.device_type)
+    if problems or detail is None:
+        raise ToolError(" ".join(problems))
     workout = read_template(detail)
     variants = _by_variant(app)
     for exercise in workout["exercises"]:
         raw = variants.get(exercise["actionLibraryId"])
         if raw:
-            exercise["groupId"] = raw["id"]
-            exercise["kind"] = summarize_exercise(raw)["kind"]
+            item = summarize_exercise(raw)
+            exercise["groupId"] = item["groupId"]
+            exercise["kind"] = item["kind"]
             exercise["sets"] = sets_for_kind(exercise["kind"], exercise["sets"])
             if exercise["kind"] != "reps":
                 exercise.pop("rm_preset", None)
@@ -72,8 +94,8 @@ def get_workout(app, code: str) -> dict:
     return {**workout, "displayUnit": app.api.unit}
 
 
-def get_planned_session(app, course_id: Annotated[int, Field(strict=True, gt=0)],
-                        type: Annotated[int, Field(strict=True)] | None = None) -> dict:
+def get_planned_session(app: App, course_id: Annotated[int, Field(strict=True, gt=0)],
+                        type: Annotated[int, Field(strict=True)] | None = None) -> JsonObject:
     """Read ordered exercises and prescribed sets, with weights in displayUnit. Pass the current
     numeric courseId from browse_programs (not courseCode) to read only an official course.
     For a calendar booking, use the `courseId` and explicit calendar `type` (1 or 2 for an
@@ -103,7 +125,7 @@ def get_planned_session(app, course_id: Annotated[int, Field(strict=True, gt=0)]
     return {**read_course(detail, actions, groups), "planType": plan_type, "displayUnit": app.api.unit}
 
 
-def _as_int(value, field: str, number: int) -> int:
+def _as_int(value: int | float | str, field: str, number: int) -> int:
     try:
         if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
             raise ValueError
@@ -112,7 +134,7 @@ def _as_int(value, field: str, number: int) -> int:
         raise ToolError(f"exercises[{number}].{field} must be a whole number.") from None
 
 
-def _id_alias(exercise: dict, keys: tuple[str, str], number: int, *, zero_missing: bool = False) -> int | None:
+def _id_alias(exercise: JsonObject, keys: tuple[str, str], number: int, *, zero_missing: bool = False) -> int | None:
     values = [_as_int(exercise[key], key, number) for key in keys if exercise.get(key) is not None]
     if zero_missing:
         values = [value for value in values if value != 0]  # existing name-based callers may use group_id=0
@@ -121,7 +143,7 @@ def _id_alias(exercise: dict, keys: tuple[str, str], number: int, *, zero_missin
     return values[0] if values else None
 
 
-def _completion_csv(value, count: int, number: int) -> str | None:
+def _completion_csv(value: object, count: int, number: int) -> str | None:
     if value in (None, ""):
         return None
     values = [part.strip() for part in str(value).split(",")]
@@ -130,22 +152,34 @@ def _completion_csv(value, count: int, number: int) -> str | None:
     return ",".join(values)
 
 
-def _preserved(action: dict, item: dict, unit: str) -> dict:
+def _preserved(action: JsonObject, item: LibraryExercise, unit: str) -> JsonObject:
     try:
         if action.get("groupId") not in (None, "", 0, "0", item["groupId"], str(item["groupId"])):
             raise ValueError("stored exercise group contradicts its variant")
-        return preserve_action(action, group_id=item["groupId"], kind=item["kind"], unit=unit)
+        return preserve_action(action, group_id=require_group_id(item), kind=item["kind"], unit=unit)
     except ValueError as exc:
         raise ToolError(f"Can't safely keep '{item['name']}' ({exc}); pass the full exercises list with "
                         "a replacement for this movement instead.") from None
 
 
-def _resolve_specs(app, exercises, unused: list[dict] | None = None) -> list[dict]:
+def _resolve_specs(
+    app: App, exercises: list[JsonObject], unused: list[JsonObject] | None = None
+) -> list[WorkoutMovement]:
     if not isinstance(exercises, list) or not exercises:
         raise ToolError("exercises must be a non-empty list.")
-    raw_by_id = {raw.get("id"): raw for raw in app.api.library()}
-    variants = {str(v.get("id")): raw for raw in raw_by_id.values() for v in raw.get("actionLibraryList") or []}
-    specs = []
+    raw_by_id: dict[int, JsonObject] = {}
+    duplicate_ids: set[int] = set()
+    variants: dict[str, int] = {}
+    for raw in app.api.library():
+        gid = exercise_group_id(raw.get("id"))
+        if gid is None:
+            continue
+        if gid in raw_by_id:
+            duplicate_ids.add(gid)
+        raw_by_id[gid] = raw
+        for variant in raw.get("actionLibraryList") or []:
+            variants[str(variant.get("id"))] = gid
+    specs: list[WorkoutMovement] = []
     for number, exercise in enumerate(exercises, 1):
         if not isinstance(exercise, dict):
             raise ToolError(f"exercises[{number}] must be an object.")
@@ -155,26 +189,34 @@ def _resolve_specs(app, exercises, unused: list[dict] | None = None) -> list[dic
             owner = variants.get(str(pinned))
             if owner is None:
                 raise ToolError(f"exercises[{number}].actionLibraryId {pinned} isn't in the exercise library.")
-            if group_id is not None and group_id != owner["id"]:
+            if group_id is not None and group_id != owner:
                 raise ToolError(f"exercises[{number}]: actionLibraryId {pinned} belongs to group_id "
-                                f"{owner['id']}, not {group_id}.")
-            group_id = owner["id"]
+                                f"{owner}, not {group_id}.")
+            group_id = owner
         item = resolve_group(app, str(exercise.get("name") or ""), group_id or 0)
-        vid = pinned if pinned is not None else variant_id(raw_by_id.get(item["groupId"]) or {})
+        group_id = require_group_id(item)
+        if group_id in duplicate_ids:
+            raise ToolError(f"Can't safely use group_id {group_id}: multiple library rows have that ID.")
+        vid = pinned if pinned is not None else variant_id(raw_by_id.get(group_id) or {})
         if vid is None:
             raise ToolError(f"{item['name']} has no playable variant in the library.")
         raw_rest = exercise.get("rest_seconds")
         rest_seconds = 60 if raw_rest is None else _as_int(raw_rest, "rest_seconds", number)
         if not 0 <= rest_seconds <= 600:
             raise ToolError(f"exercises[{number}].rest_seconds must be 0-600.")
-        spec = {"groupId": item["groupId"], "variantId": vid, "name": item["name"],
-                "kind": item["kind"], "unilateral": item["unilateral"]}
+        spec: WorkoutMovement = {
+            "groupId": group_id,
+            "variantId": vid,
+            "name": item["name"],
+            "kind": item["kind"],
+            "unilateral": item["unilateral"],
+        }
         try:
             candidates = []
             if unused:
                 candidates = [a for a in unused if (
                     str(a.get("actionLibraryId")) == str(vid) if pinned is not None
-                    else variants.get(str(a.get("actionLibraryId")), {}).get("id") == item["groupId"]
+                    else variants.get(str(a.get("actionLibraryId"))) == group_id
                 )]
             sets = validate_sets(item["kind"], exercise.get("sets"), rest_seconds, unit=app.api.unit,
                                  matching=bool(candidates))
@@ -182,7 +224,7 @@ def _resolve_specs(app, exercises, unused: list[dict] | None = None) -> list[dic
             spec["rmPreset"] = rm_preset_for(sets, exercise.get("rm_preset"))
             spec["selectCompletionMethod"] = _completion_csv(exercise.get("selectCompletionMethod"), len(sets), number)
             matches = [a for a in candidates if matches_prescription(a, spec, exercise)]
-            if matches:
+            if matches and unused is not None:
                 preserved = [_preserved(a, item, app.api.unit) for a in matches]
                 if any(a != preserved[0] for a in preserved[1:]):
                     raise ToolError(f"{item['name']}: ambiguous stored movements; can't safely preserve their settings.")
@@ -196,10 +238,10 @@ def _resolve_specs(app, exercises, unused: list[dict] | None = None) -> list[dic
     return specs
 
 
-def _specs_from_stored(app, actions: list[dict]) -> list[dict]:
+def _specs_from_stored(app: App, actions: list[JsonObject]) -> list[WorkoutMovement]:
     variants = {str(key): raw for key, raw in _by_variant(app).items()}
     names = accessory_names(app.api.accessories())
-    specs = []
+    specs: list[WorkoutMovement] = []
     for action in actions:
         raw = variants.get(str(action.get("actionLibraryId")))
         if raw is None:
@@ -207,11 +249,17 @@ def _specs_from_stored(app, actions: list[dict]) -> list[dict]:
                             "it's no longer in the library. "
                             "Pass the full exercises list instead.")
         item = summarize_exercise(raw, names)
-        specs.append({**item, "storedAction": _preserved(action, item, app.api.unit)})
+        specs.append({
+            "groupId": require_group_id(item),
+            "name": item["name"],
+            "kind": item["kind"],
+            "unilateral": item["unilateral"],
+            "storedAction": _preserved(action, item, app.api.unit),
+        })
     return specs
 
 
-def _avoided_flags(app, specs: list[dict]) -> dict:
+def _avoided_flags(app: App, specs: list[WorkoutMovement]) -> JsonObject:
     """Any spec whose groupId the user has marked ⊘avoided, so the caller can tell them."""
     marks = app.memory.marks()
     avoided = [{"groupId": s["groupId"], "name": s["name"], "reason": marks[s["groupId"]]["reason"]}
@@ -224,7 +272,7 @@ def _avoided_flags(app, specs: list[dict]) -> dict:
                               "Tell the user."}
 
 
-def _fact_guard(app) -> dict:
+def _fact_guard(app: App) -> JsonObject:
     """The user's hard constraints and uncurated legacy facts, so the caller re-checks the workout."""
     digest = app.memory.fact_digest()
     out = {}
@@ -237,31 +285,55 @@ def _fact_guard(app) -> dict:
     return out
 
 
-def _verified(app, body: dict, row: dict) -> dict:
-    stored = app.api.template(row["code"])
-    mismatches = []
-    if isinstance(stored, dict):
-        compared = False
-        for field in ("code", "id"):
-            if stored.get(field) not in (None, "") and row.get(field) not in (None, ""):
-                compared = True
-                if str(stored[field]) != str(row[field]):
-                    mismatches.append(f"Saved detail has a different template {field} than the listed row.")
-        if not compared:
-            mismatches.append("Saved detail has no comparable template id or code.")
-    else:
-        mismatches.append("Speediance returned no usable template detail after saving.")
+def _detail_identity_problems(detail: object, row: TemplateRow, device_type: int) -> list[str]:
+    if not isinstance(detail, dict) or not detail:
+        return ["Speediance returned no detail for the listed template."]
+    if "id" not in detail and "code" not in detail:
+        return ["Template detail has no comparable id or code."]
+    expected_id, expected_code = template_pair(row)
+    problems = []
+    if "id" in detail and positive_id(detail["id"]) != expected_id:
+        problems.append("Template detail has an invalid or conflicting id.")
+    if "code" in detail and (not valid_code(detail["code"]) or detail["code"] != expected_code):
+        problems.append("Template detail has an invalid or conflicting code.")
+    if not matching_device(detail, device_type):
+        problems.append("Template detail has an invalid or conflicting device type.")
+    return problems
+
+
+def _template_result(body: JsonObject, row: TemplateRow) -> JsonObject:
+    return {"id": row["id"], "code": row["code"], "name": row.get("name"),
+            "exercises": len(body["actionLibraryList"])}
+
+
+def _receipt_matches(receipt: object, row: TemplateRow, device_type: int, *, previous_id: int | None = None) -> bool:
+    if not isinstance(receipt, dict):
+        return True  # Non-identifying acknowledgement; verification still requires readback.
+    template_id, code = template_pair(row)
+    allowed_ids = {template_id} if previous_id is None else {template_id, previous_id}
+    return (matching_device(receipt, device_type)
+            and ("id" not in receipt or positive_id(receipt["id"]) in allowed_ids)
+            and ("code" not in receipt or receipt["code"] == code))
+
+
+def _verified(app: App, body: JsonObject, row: TemplateRow) -> JsonObject:
+    try:
+        stored = app.api.template(row["code"])
+        mismatches = _detail_identity_problems(stored, row, app.api.device_type)
+    except SpeedianceError:
+        stored = None
+        mismatches = ["Could not read the template detail after saving."]
     identities_match = not mismatches
     if identities_match:
         try:
             mismatches.extend(verify(body, stored))
         except (AttributeError, TypeError, ValueError):
             mismatches.append("Speediance returned a malformed template prescription after saving.")
-    out = {"id": row.get("id"), "code": row.get("code"), "name": row.get("name"),
-           "verified": not mismatches, "exercises": len(body["actionLibraryList"])}
+    out = {**_template_result(body, row), "verified": not mismatches}
     if mismatches:
         out["mismatches"] = mismatches
-        out["warning"] = "The saved template doesn't match what was sent — check it in the Speediance app before training."
+        out["warning"] = ("The saved template could not be verified — check it in the Speediance app "
+                          "before retrying or training.")
         try:
             rounding = rounded_loads(body, stored, unit=app.api.unit) if identities_match else []
         except (AttributeError, TypeError, ValueError, OverflowError):
@@ -271,14 +343,15 @@ def _verified(app, body: dict, row: dict) -> dict:
     return out
 
 
-def _clean_name(name) -> str:
+def _clean_name(name: object) -> str:
     name = str(name or "").strip()
     if not name or len(name) > MAX_NAME:
         raise ToolError(f"name must be 1-{MAX_NAME} characters.")
     return name
 
 
-def create_workout(app, name: str, exercises: list[dict]) -> dict:
+@pin_template_scope
+def create_workout(app: App, name: str, exercises: list[JsonObject]) -> JsonObject:
     """Create a custom workout template. `exercises` is an ordered list of
     {"name": "..." or "group_id": N, "sets": [...], "rest_seconds": 60}. Sets by movement kind:
     reps -> {"reps": 10, "weight": 50}; timed -> {"seconds": 45}; Vita (level) -> {"seconds": 30, "level": 12}.
@@ -299,22 +372,42 @@ def create_workout(app, name: str, exercises: list[dict]) -> dict:
     name = _clean_name(name)
     specs = _resolve_specs(app, exercises)
     avoided = _avoided_flags(app, specs)
-    before = {r.get("id") for r in app.api.templates()}
     body = build_template(name, specs, unit=app.api.unit, device_type=app.api.device_type)
+    baseline = template_rows(app, for_creation=True)
+    before_ids, before_codes = {int(r["id"]) for r in baseline}, {r["code"] for r in baseline}
     try:
-        app.api.save_template(body)
+        receipt = app.api.save_template(body)
     except Rejected as exc:
         raise ToolError(f"Speediance rejected the workout: {exc.api_message or f'code {exc.code}'}. "
                         "If your account is at its custom-workout limit, update or delete an existing template "
-                        "(ask the user before deleting).") from None
-    created = [r for r in app.api.templates() if r.get("id") not in before and r.get("name") == name]
-    if not created:
-        raise ToolError("Speediance accepted the workout but it isn't in your list yet — check list_my_workouts "
-                        "before retrying, to avoid a duplicate.")
-    return {**_verified(app, body, max(created, key=lambda r: r.get("id") or 0)), **avoided, **_fact_guard(app)}
+                        f"(ask the user before deleting). {CHECK_BEFORE_RETRY}") from None
+    except SpeedianceError as exc:
+        raise template_write_error(app, exc) from exc
+    unconfirmed = ("Could not identify one new workout template after saving. "
+                   "Please check list_my_workouts before retrying, to avoid a duplicate.")
+    try:
+        rows_after = template_rows(app, for_creation=True)
+    except (SpeedianceError, ToolError) as exc:
+        raise ToolError(unconfirmed) from exc
+    # An edit can change an id while keeping its code, so both identities must be new.
+    created = [r for r in rows_after if r["code"] not in before_codes and r.get("name") == name]
+    if len(created) != 1 or int(created[0]["id"]) in before_ids:
+        raise ToolError(unconfirmed)
+    if not _receipt_matches(receipt, created[0], app.api.device_type):
+        raise ToolError(f"The save receipt does not match the new workout template. {CHECK_BEFORE_RETRY}")
+    return {**_verified(app, body, created[0]), **avoided, **_fact_guard(app)}
 
 
-def update_workout(app, template_id: str | int, name: str | None = None, exercises: list[dict] | None = None) -> dict:
+def _check_preserved_exercise_count(row: TemplateRow, count: int) -> None:
+    reported = row["actionNum"]
+    if reported is not None and str(reported) != str(count):
+        raise ToolError("The template detail and list disagree on the number of exercises. Fetch it again before renaming.")
+
+
+@pin_template_scope
+def update_workout(
+    app: App, template_id: TemplateHandle, name: str | None = None, exercises: list[JsonObject] | None = None,
+) -> JsonObject:
     """Edit a template in place (an edit never uses a new slot). `template_id` is its `code` (preferred)
     or numeric id. Omitted fields keep their current value; `exercises`, when given, replaces the whole
     list (same format as create_workout) — start from get_workout and keep the exact variant and
@@ -322,55 +415,81 @@ def update_workout(app, template_id: str | int, name: str | None = None, exercis
     discard its prior counterweights (reported in counterweightDropped). Verified by read-back.
     The reply carries the user's hardConstraints and legacyUnreviewed facts when there are any.
     Re-check these against the workout before telling the user it's done."""
-    row = _row_by_code(app, template_id)
-    detail = app.api.template(row["code"])
-    if not isinstance(detail, dict) or not detail:
-        raise ToolError(f"Speediance returned no detail for template {template_id!r}.")
-    if ((detail.get("id") is not None and str(detail["id"]) != str(row["id"]))
-            or (detail.get("code") is not None and detail["code"] != row["code"])):
-        raise ToolError("The template changed while it was being read. Fetch it again before updating.")
+    row = select_template(app, template_id)
+    try:
+        detail = app.api.template(row["code"])
+    except AuthExpired:
+        raise
+    except SpeedianceError as exc:
+        raise ToolError(f"Could not read the workout template detail. {REFRESH_TEMPLATES}") from exc
+    problems = _detail_identity_problems(detail, row, app.api.device_type)
+    if problems or detail is None:
+        raise ToolError(f"{' '.join(problems)} {REFRESH_TEMPLATES}")
     try:
         unused = stored_actions(detail)
     except ValueError as exc:
         raise ToolError(f"Can't safely update template {template_id!r}: {exc}.") from None
-    if exercises is None and row.get("actionNum") is not None and str(row["actionNum"]) != str(len(unused)):
-        raise ToolError("The template detail and list disagree on the number of exercises. Fetch it again before renaming.")
+    if exercises is None:
+        _check_preserved_exercise_count(row, len(unused))
     specs = _specs_from_stored(app, unused) if exercises is None else _resolve_specs(app, exercises, unused)
     avoided = _avoided_flags(app, specs)
-    # Only a newly-supplied name is cleaned/validated; an unchanged existing name (possibly
-    # longer than MAX_NAME, e.g. from the app) must not block an exercises-only update.
-    new_name = _clean_name(name) if name is not None else str(row.get("name") or "")
-    # An in-place edit keeps the code but re-inserts the row under a NEW numeric id (verified live
-    # 2026-09-27), so a duplicate shows up as a new CODE, not a new id.
-    before_codes = {r.get("code") for r in app.api.templates()}
+    if name is None:
+        # Preserve the stored string verbatim, even when it exceeds MAX_NAME.
+        new_name = row["name"]
+        if new_name is None or not new_name.strip():
+            raise ToolError(f"The template has no usable name to preserve. {REFRESH_TEMPLATES}")
+    else:
+        new_name = _clean_name(name)
     body = build_template(new_name, specs, unit=app.api.unit, device_type=app.api.device_type, template_id=row["id"])
-    for field in ("deviceType", "bgColor"):
-        if detail.get(field) is not None:
-            body[field] = _as_int(detail[field], field, 0)
+    if detail.get("bgColor") is not None:
+        body["bgColor"] = _as_int(detail["bgColor"], "bgColor", 0)
     if (exercises is None or not unused and all("storedAction" in s for s in specs)) and detail.get("totalCapacity") is not None:
         total = stored_number(detail["totalCapacity"])
         if total is None:
             raise ToolError("Can't safely update: stored totalCapacity is invalid.")
         body["totalCapacity"] = total
-    app.api.save_template(body)
-    rows_after = app.api.templates()
-    matching = next((r for r in rows_after if r.get("code") == row["code"]), None)
-    new_rows = [r for r in rows_after if r.get("code") not in before_codes]
 
+    latest = template_rows(app)
+    latest_row = select_template(app, template_id, rows=latest)
+    if template_pair(latest_row) != template_pair(row):
+        raise ToolError(f"The template changed while it was being read. {REFRESH_TEMPLATES}")
+    if name is None and latest_row["name"] != new_name:
+        raise ToolError(f"The template name changed or is no longer usable. {REFRESH_TEMPLATES}")
+    if exercises is None:
+        _check_preserved_exercise_count(latest_row, len(unused))
+    before_codes = {r["code"] for r in latest}
+    try:
+        receipt = app.api.save_template(body)
+    except SpeedianceError as exc:
+        raise template_write_error(app, exc) from exc
+
+    # Edits may reissue the numeric id under the same stable code. Do not query
+    # detail if there is no uniquely identified row in the new list.
     problems = []
-    if matching is None:
-        problems.append(f"template {row['code']!r} is no longer listed after the update — it may have "
-                        "been replaced.")
-    elif matching.get("name") != new_name:
-        problems.append(f"name sent {new_name!r} but Speediance shows {matching.get('name')!r}.")
-    if new_rows:
-        problems.append("Speediance created a new template instead of editing this one (new code "
-                        f"{new_rows[0].get('code')}) — check list_my_workouts for a duplicate.")
+    matching = None
+    try:
+        rows_after = template_rows(app)
+    except (SpeedianceError, ToolError):
+        problems.append("Could not read a valid template list after the update.")
+    else:
+        # This is an exact stable code from the pinned pair, not a caller's overloaded handle.
+        matches = [r for r in rows_after if r["code"] == row["code"]]
+        if not matches:
+            problems.append(f"Template {row['code']!r} is no longer listed after the update.")
+        elif len(matches) != 1 or not identity_is_unique(matches[0], rows_after):
+            problems.append(f"Template {row['code']!r} is ambiguous after the update.")
+        else:
+            matching = matches[0]
+            if matching.get("name") != new_name:
+                problems.append(f"name sent {new_name!r} but Speediance shows {matching.get('name')!r}.")
+        if any(r["code"] not in before_codes for r in rows_after):
+            problems.append("A new template appeared during the update — check list_my_workouts for a duplicate.")
 
-    # Don't fabricate the name when the row is missing; report the mismatch instead.
-    result_row = {"id": matching.get("id") if matching else row["id"], "code": row["code"],
-                  "name": matching.get("name") if matching else None}
-    out = {**_verified(app, body, result_row), **avoided, **_fact_guard(app)}
+    if matching is not None and not _receipt_matches(receipt, matching, app.api.device_type, previous_id=body["id"]):
+        problems.append("The save receipt does not match the updated workout template.")
+        matching = None
+    result = _verified(app, body, matching) if matching is not None else {**_template_result(body, row), "name": None}
+    out = {**result, **avoided, **_fact_guard(app)}
     if exercises is not None:
         dropped = [a.get("title") or str(a.get("actionLibraryId")) for a in unused
                    if a.get("counterweight") or a.get("counterweight2")]
@@ -380,13 +499,24 @@ def update_workout(app, template_id: str | int, name: str | None = None, exercis
         out["verified"] = False
         out["mismatches"] = problems + out.get("mismatches", [])
         out["warning"] = ("The update didn't apply as expected — check list_my_workouts and the "
-                          "Speediance app before training.")
+                          "Speediance app before retrying or training.")
     return out
 
 
-def delete_workout(app, template_id: str | int) -> dict:
+@pin_template_scope
+def delete_workout(app: App, template_id: TemplateHandle) -> JsonObject:
     """Permanently delete a custom template, by `code` (preferred) or numeric id. Not reversible —
     only when the user asked for it."""
-    row = _row_by_code(app, template_id)
-    app.api.delete_template(row["id"])
+    row = select_template(app, template_id)
+    selected_id, code = template_pair(row)
+    try:
+        app.api.delete_template(selected_id)
+    except SpeedianceError as exc:
+        raise template_write_error(app, exc) from exc
+    try:
+        rows_after = template_rows(app)
+    except (SpeedianceError, ToolError) as exc:
+        raise ToolError(f"Could not read a valid template list after deleting. {CHECK_BEFORE_RETRY}") from exc
+    if any(int(r["id"]) == selected_id or r["code"] == code for r in rows_after):
+        raise ToolError(f"The deleted template's id or code is still listed. {CHECK_BEFORE_RETRY}")
     return {"deleted": True, "code": row["code"], "name": row.get("name")}

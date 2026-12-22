@@ -6,21 +6,118 @@ from typing import Annotated
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
-from ..speediance.api import CatalogPageError
+from ..models import JsonObject
+from ..speediance.api import PLAN_CALENDAR_TYPES, CatalogPageError
 from ..speediance.client import AuthExpired, SpeedianceError
 from ._common import parse_date
-from .workouts import _row_by_code
+from ._template_identity import (
+    CHECK_BEFORE_RETRY,
+    TemplateRow,
+    pin_template_scope,
+    positive_id,
+    select_template,
+    template_pair,
+    template_write_error,
+    valid_code,
+)
+from .context import App
 
 
-def _reserve(app, date: str, code: str, status: int) -> dict:
+def _calendar_flag(entry: JsonObject, key: str) -> bool | None:
+    if key not in entry:
+        return None
+    flag = entry[key]
+    if type(flag) not in (int, bool) or flag not in (0, 1):
+        raise SpeedianceError(f"Speediance returned an invalid calendar {key} flag.")
+    return bool(flag)
+
+
+def _has_calendar_id(entry: JsonObject, key: str) -> bool:
+    value = entry.get(key)
+    # Some non-template rows use a zero placeholder for the inapplicable ID.
+    return value is not None and not (type(value) in (str, int) and value in (0, "0"))
+
+
+def _template_booking_state(entry: JsonObject, template_id: int, code: str) -> tuple[bool, bool | None]:
+    """Return any reservation flag and, for the selected unfinished template, its state."""
+    reserved = _calendar_flag(entry, "isReservation")
+    kind = entry.get("type")
+    course_fields = ("courseId", "courseReservationId")
+    has_course_id = any(_has_calendar_id(entry, field) for field in course_fields)
+    has_template_id = _has_calendar_id(entry, "templateId")
+    is_course = type(kind) is int and kind in PLAN_CALENDAR_TYPES
+    is_custom = type(kind) is int and kind == 3
+    if (has_template_id and (is_course or has_course_id)) or (is_custom and has_course_id):
+        raise SpeedianceError("Speediance returned conflicting course and template identity data.")
+    if (_calendar_flag(entry, "isFinish") or is_course
+            or ("type" not in entry and any(positive_id(entry.get(field)) is not None for field in course_fields))):
+        return reserved is True, None
+    legacy_template = ("type" not in entry and positive_id(entry.get("templateId")) is not None
+                       and valid_code(entry.get("code")))
+    if not (is_custom or legacy_template):
+        raise SpeedianceError("Speediance returned an invalid calendar entry type.")
+
+    matches = []
+    if "templateId" in entry:
+        entry_id = positive_id(entry["templateId"])
+        if entry_id is None:
+            raise SpeedianceError("Speediance returned an invalid calendar templateId.")
+        matches.append(entry_id == template_id)
+    if "code" in entry:
+        if not valid_code(entry["code"]):
+            raise SpeedianceError("Speediance returned an invalid calendar template code.")
+        matches.append(entry["code"] == code)
+    if reserved is None or not matches or (any(matches) and not all(matches)):
+        raise SpeedianceError("Speediance returned missing or conflicting template booking data.")
+    return reserved, reserved if all(matches) else None
+
+
+def _booked_template(app: App, date: str, row: TemplateRow) -> bool:
+    month = date[:7]
+    template_id, code = template_pair(row)
+    days: set[str] = set()
+    target_states: list[bool] = []
+    for day in app.api.calendar(month, require_list=True):
+        try:
+            day_text = day["date"]
+            if calendar_date.fromisoformat(day_text).isoformat() != day_text or day_text[:7] != month or day_text in days:
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            raise SpeedianceError("Speediance returned an invalid or duplicate calendar day.") from None
+        days.add(day_text)
+        entries = day.get("trainingPlanList")
+        if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
+            raise SpeedianceError("Speediance returned invalid calendar entries.")
+        if day_text == date:
+            states = [_template_booking_state(entry, template_id, code) for entry in entries]
+            target_states = [target for _, target in states if target is not None]
+            day_flag = _calendar_flag(day, "isReservationDay")
+            if day_flag is not None and day_flag != any(reserved for reserved, _ in states):
+                raise SpeedianceError("The calendar day and its reservations disagree.")
+    if len(target_states) > 1:
+        raise SpeedianceError("Speediance returned duplicate template bookings.")
+    return target_states == [True]
+
+
+@pin_template_scope
+def _reserve_template(app: App, date: str, code: str | int, add: bool) -> JsonObject:
     date = parse_date(date)
-    row = _row_by_code(app, code)
-    app.api.reserve(date, row["code"], status)
+    row = select_template(app, code)
+    try:
+        app.api.reserve(date, row["code"], int(add))
+    except SpeedianceError as exc:
+        raise template_write_error(app, exc) from exc
+    try:
+        booked = _booked_template(app, date, row)
+    except SpeedianceError as exc:
+        raise ToolError(f"The calendar could not confirm the template change. {CHECK_BEFORE_RETRY}") from exc
+    if booked != add:
+        raise ToolError(f"The calendar did not show the requested template change. {CHECK_BEFORE_RETRY}")
     return {"date": date, "code": row["code"], "name": row.get("name")}
 
 
-def _booked_courses(app, date: str) -> list[dict]:
-    bookings = []
+def _booked_courses(app: App, date: str) -> list[JsonObject]:
+    bookings: list[JsonObject] = []
     for day in app.api.calendar(date[:7], require_list=True):
         try:
             day_text = day["date"]
@@ -39,7 +136,7 @@ def _booked_courses(app, date: str) -> list[dict]:
     return bookings
 
 
-def _reserve_course(app, date: str, code: str, add: bool) -> dict:
+def _reserve_course(app: App, date: str, code: str, add: bool) -> JsonObject:
     date = parse_date(date)
     if add:
         try:
@@ -69,20 +166,20 @@ def _reserve_course(app, date: str, code: str, add: bool) -> dict:
     return {"date": date, "courseCode": code, "name": name, "verified": present == add}
 
 
-def _change_reservation(app, date: str, code: str | None, course_code: str | None, add: bool) -> dict:
+def _change_reservation(app: App, date: str, code: str | int | None, course_code: str | None, add: bool) -> JsonObject:
     if course_code is not None:
         if code is not None or not isinstance(course_code, str) or not course_code.strip():
             raise ToolError("Pass exactly one nonblank selector: `code` or `course_code`.")
         reservation = _reserve_course(app, date, course_code.strip(), add)
     else:
-        if code is None or not str(code).strip():
+        if code is None or (isinstance(code, str) and not code.strip()):
             raise ToolError("Pass exactly one nonblank selector: `code` or `course_code`.")
-        reservation = _reserve(app, date, code, int(add))
+        reservation = _reserve_template(app, date, code, add)
     return {("scheduled" if add else "unscheduled"): True, **reservation}
 
 
-def schedule_workout(app, date: str, code: str | None = None, add: bool = True,
-                     course_code: str | None = None) -> dict:
+def schedule_workout(app: App, date: str, code: str | None = None, add: bool = True,
+                     course_code: str | None = None) -> JsonObject:
     """Book a workout on a day (YYYY-MM-DD), or remove it with add=false. Pass exactly one
     selector: `code` from list_my_workouts or `course_code` (courseCode from browse_programs).
     Only book or remove a course when requested. For courses, check `verified` after the change.
@@ -90,38 +187,38 @@ def schedule_workout(app, date: str, code: str | None = None, add: bool = True,
     return _change_reservation(app, date, code, course_code, add)
 
 
-def unschedule_workout(app, date: str, code: str | None = None, course_code: str | None = None) -> dict:
+def unschedule_workout(app: App, date: str, code: str | None = None, course_code: str | None = None) -> JsonObject:
     """Remove a booking from a day (YYYY-MM-DD). Use its template `code` or the official
     course `code` from get_calendar as `course_code`, not both. For courses, check `verified`.
     """
     return _change_reservation(app, date, code, course_code, False)
 
 
-def _scalars(record: dict) -> dict:
+def _scalars(record: JsonObject) -> JsonObject:
     return {k: v for k, v in record.items() if not isinstance(v, (dict, list)) and v not in (None, "")}
 
 
-def _names(items: list) -> list:
+def _names(items: list[object]) -> list[str | int | None]:
     return [i.get("name") or i.get("title") or i.get("id") for i in items[:50] if isinstance(i, dict)]
 
 
-def _dict_rows(items: object) -> list[dict]:
+def _dict_rows(items: object) -> list[JsonObject]:
     return [row for row in items if isinstance(row, dict)] if isinstance(items, list) else []
 
 
-def _categories(course: dict) -> list[str]:
+def _categories(course: JsonObject) -> list[str]:
     return [name for row in _dict_rows(course.get("categoryList"))
             if isinstance(name := row.get("categoryName"), str) and name]
 
 
-def _course_row(c: dict) -> dict:
+def _course_row(c: JsonObject) -> JsonObject:
     cid = c.get("id")
     return {"courseCode": c.get("code"), "courseId": cid if type(cid) is int and cid > 0 else None,
             "title": c.get("courseTitle"), "minutes": c.get("durationMinute"),
             "difficulty": c.get("difficultyId")}
 
 
-def _schedule(program: dict) -> list[dict]:
+def _schedule(program: JsonObject) -> list[JsonObject]:
     weeks = program.get("exclusivePlanWeekList")
     if not isinstance(weeks, list):
         return []
@@ -135,9 +232,9 @@ def _next_offset(count: int, end: int) -> int | None:
     return end if end < count else None
 
 
-def browse_programs(app, query: str = "", program_id: int = 0,
+def browse_programs(app: App, query: str = "", program_id: int = 0,
                     offset: Annotated[int, Field(strict=True, ge=0)] = 0,
-                    limit: Annotated[int, Field(strict=True, ge=1, le=100)] = 50) -> dict:
+                    limit: Annotated[int, Field(strict=True, ge=1, le=100)] = 50) -> JsonObject:
     """Browse official programs and, with a search query, courses by title, category or exact courseCode.
 
     In list mode, offset is zero-based and limit is 1–100 per list (default 50).

@@ -15,8 +15,8 @@ import math
 import secrets
 import threading
 import time
+from collections.abc import Awaitable, Callable
 from string import Template
-from typing import Callable
 from urllib.parse import urlparse
 
 import anyio
@@ -24,7 +24,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from .oauth import SpeedianceOAuthProvider
-from .oauth_store import OAuthStore
+from .oauth_store import OAuthStore, PendingLogin
 from .speediance.client import LoginFailed, NotSignedIn, SpeedianceError
 
 WINDOW = 15 * 60
@@ -80,7 +80,7 @@ FORM = Template("""<form method="post" action="/login">
 
 class LoginGate:
     def __init__(self, store: OAuthStore, verify: Callable[[str, str], None], account_email: str, *,
-                 clock: Callable[[], float] = time.time):
+                 clock: Callable[[], float] = time.time) -> None:
         self.store = store
         self.verify = verify
         # The exact string Speediance is told to log in as (never the caller-typed one: Unicode
@@ -148,7 +148,7 @@ def _rate_key(address: str) -> str:
     return address
 
 
-def _redirect_host(pending: dict) -> str:
+def _redirect_host(pending: PendingLogin) -> str:
     """The host the pending request's redirect_uri points at (spec: shown on the page so the
     user knows where they'll be sent, since anyone can dynamically-register a client name)."""
     params = json.loads(pending["params_json"])
@@ -161,7 +161,9 @@ def _client_name(store: OAuthStore, client_id: str, fallback: str) -> str:
     return name or fallback or "Claude"
 
 
-def _page(store: OAuthStore, request_id: str, pending: dict | None, error: str | None, status: int) -> HTMLResponse:
+def _page(
+    store: OAuthStore, request_id: str, pending: PendingLogin | None, error: str | None, status: int
+) -> HTMLResponse:
     if pending is None:
         form, client, notice = "", "Claude", ""
     else:
@@ -175,7 +177,10 @@ def _page(store: OAuthStore, request_id: str, pending: dict | None, error: str |
     return HTMLResponse(body, status_code=status, headers=SECURITY_HEADERS)
 
 
-def sign_in_handlers(provider: SpeedianceOAuthProvider, store: OAuthStore, gate: LoginGate):
+type Handler = Callable[[Request], Awaitable[Response]]
+
+
+def sign_in_handlers(provider: SpeedianceOAuthProvider, store: OAuthStore, gate: LoginGate) -> tuple[Handler, Handler]:
     async def show(request: Request) -> Response:
         request_id = request.query_params.get("request", "")
         pending = store.get_pending(request_id)
