@@ -22,6 +22,8 @@ class RepSet(TypedDict):
     setIndex: int
     left: list[Rep]
     right: list[Rep]
+    leftCount: int | None
+    rightCount: int | None
     bilateralEqualLoad: bool
 
 
@@ -89,7 +91,10 @@ def _sets(action: JsonObject, free: bool) -> list[RepSet]:
         pinned = summary.get("leftRight", data.get("leftRight")) not in (None, 0, "0")
         unilateral = action.get("isSides" if free else "isLeftRight") in (1, "1")
         equal = bool(left_load) and left_load == right_load
+        count_key = "Reps" if free else "Count"
         sets.append({"setIndex": completed, "left": left, "right": right,
+                     "leftCount": whole_number(summary.get("left" + count_key)),
+                     "rightCount": whole_number(summary.get("right" + count_key)),
                      "bilateralEqualLoad": equal and not pinned and not unilateral})
     return sets
 

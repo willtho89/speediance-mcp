@@ -69,12 +69,12 @@ def _loss(reference: float, current: float) -> float:
     return round(100 * (1 - current / reference), 1)
 
 
-def _velocity(reps: list[Rep], first_peak: float | None) -> CableVelocity | None:
+def _velocity(reps: list[Rep], count: int | None, first_peak: float | None) -> CableVelocity | None:
     speeds = [v for r in reps if (v := r["speedMps"]) is not None]
     if not speeds:
         return None
     peak = max(speeds)
-    last = reps[-1]["speedMps"]
+    last = reps[-1]["speedMps"] if count is None or count == len(reps) else None
     return {"peakSpeedMps": peak, "lastSpeedMps": last,
             "lossPct": _loss(peak, last) if last is not None and len(speeds) > 1 else None,
             "vsFirstSetPct": _loss(first_peak, peak) if first_peak else None}
@@ -91,7 +91,8 @@ def get_velocity_loss(app: App, training_id: int, group_id: int = 0) -> Velocity
         for trace in exercise["sets"]:
             entry: VelocitySet = {"setIndex": trace["setIndex"], "left": None, "right": None}
             for side in ("left", "right"):
-                velocity = _velocity(trace[side], first.get(side))
+                count = trace["leftCount"] if side == "left" else trace["rightCount"]
+                velocity = _velocity(trace[side], count, first.get(side))
                 if velocity:
                     first.setdefault(side, velocity["peakSpeedMps"])
                     entry[side] = velocity

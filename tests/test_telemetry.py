@@ -108,6 +108,26 @@ class TestVelocityLoss(unittest.TestCase):
         self.assertEqual(second["right"]["vsFirstSetPct"], -25)
         self.assertEqual(second["right"]["lossPct"], 0)
 
+    def test_short_trace_does_not_substitute_the_penultimate_rep_for_the_last(self):
+        app, _ = session(self, movement({**lifted(leftRopeSpeeds=[1.0, 0.8]), "leftCount": 3}))
+        (exercise,) = performance.get_velocity_loss(app, 5001)["exercises"]
+        (trace,) = exercise["sets"]
+        self.assertIsNone(trace["left"]["lastSpeedMps"])
+        self.assertIsNone(trace["left"]["lossPct"])
+
+    def test_free_lift_uses_per_cable_count(self):
+        free = fx.free_lift(900, 990, 45)
+        raw = free["actionList"][0]["setList"][0]
+        raw["summary"].update(leftReps=3, rightReps=2)
+        raw["rawRepList"] = [{"side": side, "speedMps": speed} for speed in (1, 0.7) for side in ("left", "right")]
+        routes = fx.standard_routes()
+        routes["GET", fx.DETAIL + "freeTraining/6001"] = free
+        app, _ = make_app(self, routes)
+        (exercise,) = performance.get_velocity_loss(app, 6001)["exercises"]
+        (trace,) = exercise["sets"]
+        self.assertIsNone(trace["left"]["lossPct"])
+        self.assertEqual(trace["right"]["lossPct"], 30)
+
     def test_missing_last_speed_and_single_sample_do_not_imply_zero_loss(self):
         app, _ = session(self, movement(lifted(leftRopeSpeeds=[1, 0.8, None], rightRopeSpeeds=[0.6]),
                                         lifted(leftWatts=[40, 30, 25], leftRopeSpeeds=[1, 0.8])))
