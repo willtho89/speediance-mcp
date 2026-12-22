@@ -29,6 +29,16 @@ class Source(NamedTuple):
     duration: int
 
 
+def _local_time(stamp: datetime, zone: ZoneInfo) -> datetime:
+    if stamp.tzinfo is not None:
+        return stamp.astimezone(zone)
+    local = stamp.replace(tzinfo=zone)
+    # ZoneInfo gives the two folds different offsets in both gaps and repeated hours.
+    if local.replace(fold=0).utcoffset() != local.replace(fold=1).utcoffset():
+        raise ValueError("Missing offset for a skipped or repeated local time.")
+    return local
+
+
 def _session_start(row: JsonObject, zone: ZoneInfo) -> datetime:
     value = row.get("startTime")
     if not isinstance(value, str) or len(value) <= 10:
@@ -61,9 +71,8 @@ def finished(records: list[tuple[datetime, JsonObject]], settings: Jobs, now: da
         end = datetime.fromisoformat(end_text)
         if (end.tzinfo is None) != (start.tzinfo is None):
             raise ValueError("Inconsistent source session timestamps.")
-        if end.tzinfo is None:
-            start = start.replace(tzinfo=now.tzinfo)
-            end = end.replace(tzinfo=now.tzinfo)
+        zone = ZoneInfo(settings.timezone)
+        start, end = _local_time(start, zone), _local_time(end, zone)
         if not start.astimezone(UTC) < end.astimezone(UTC) <= now.astimezone(UTC):
             raise ValueError("Unfinished or inconsistent source session.")
         candidates.append(Source(start.date(), ident, row["title"], start.isoformat(), end.isoformat(), duration))
@@ -177,9 +186,9 @@ def run(app: App, now: datetime, settings: Jobs, state: JsonObject, save: Callab
         return message
 
     zone = ZoneInfo(settings.timezone)
-    now = now.astimezone(zone) if now.tzinfo else now.replace(tzinfo=zone)
-    today = now.date()
     try:
+        now = _local_time(now, zone)
+        today = now.date()
         history = list(_history(app.api, today - DAY, today, zone))
         source = finished(history, settings, now)
     except (SpeedianceError, ValueError, OverflowError):

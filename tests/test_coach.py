@@ -157,7 +157,7 @@ class TestJobs(unittest.TestCase):
     def settings(self, home):
         return Jobs(sockets=home, state=home, timezone="UTC", schedule={0: "Pull Day", 1: "Example"})
 
-    def followup_fixture(self, *, derive=False):
+    def followup_fixture(self, *, derive=False, days=()):
         from speediance_mcp.coach.settings import Derive
 
         store = TemplateStore()
@@ -168,6 +168,7 @@ class TestJobs(unittest.TestCase):
         history = [dict(fx.HISTORY[0], startTime="2026-08-31T11:00", endTime="2026-08-31T12:00")]
         fake.routes["GET", fx.HISTORY_PATH] = lambda req: history
         calendar = {"2026-08-31": [], "2026-09-01": [], "2026-09-07": [], "2026-09-08": []}
+        calendar.update({day: [] for day in days})
         fake.routes["GET", MONTH_PATH] = lambda req: [
             {"date": day, "trainingPlanList": plans}
             for day, plans in calendar.items() if day.startswith(req.url.params["date"])
@@ -355,6 +356,31 @@ class TestJobs(unittest.TestCase):
                     self.assertIn("Booked", result)
                 else:
                     self.assert_no_posts(fake)
+
+    def test_clock_changes_require_explicit_offsets_for_ambiguous_or_missing_times(self):
+        for derive in (False, True):
+            for day, start, end, now, booked in (
+                ("2026-10-25", "01:45", "02:45", "02:10+01:00", False),
+                ("2026-10-25", "02:15", "03:15", "04:00+01:00", False),
+                ("2026-10-25", "01:45+02:00", "02:45+02:00", "02:10+01:00", True),
+                ("2026-10-25", "01:45+02:00", "02:45+01:00", "02:10+01:00", False),
+                ("2026-03-29", "01:45", "02:45", "04:00+02:00", False),
+                ("2026-03-29", "02:15", "03:45", "04:00+02:00", False),
+                ("2026-03-29", "01:45+01:00", "03:15+02:00", "04:00+02:00", True),
+            ):
+                with self.subTest(derive=derive, day=day, start=start, end=end):
+                    target = str(date.fromisoformat(day) + followup.DAY)
+                    app, fake, settings, _, history, _ = self.followup_fixture(derive=derive, days=(day, target))
+                    settings.timezone = "Europe/Berlin"
+                    settings.schedule = {6: "Pull Day", 0: "Example"}
+                    if derive:
+                        settings.derive.source, settings.derive.target = 6, 0
+                    history[0].update(startTime=f"{day}T{start}", endTime=f"{day}T{end}")
+                    result = followup.run(app, datetime.fromisoformat(f"{day}T{now}"), settings, {}, lambda _: None)
+                    if booked:
+                        self.assertIn("Booked", result)
+                    else:
+                        self.assert_no_posts(fake)
 
     def test_clear_day_with_stable_inventory_allows_one_creation_and_booking(self):
         app, fake, settings, today, _, _ = self.followup_fixture(derive=True)
