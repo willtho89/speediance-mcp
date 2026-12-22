@@ -29,6 +29,10 @@ def _timestamp(value: object) -> datetime:
     return datetime.fromisoformat(value)
 
 
+def local_start(value: object, zone: tzinfo) -> datetime:
+    return _local_time(_timestamp(value), zone)
+
+
 def session_times(
     row: JsonObject, zone: tzinfo, now: datetime, *, day: date | None = None,
 ) -> tuple[datetime | None, datetime | None]:

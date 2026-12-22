@@ -422,6 +422,29 @@ class TestJobs(unittest.TestCase):
                 self.assertEqual(followup.run(app, noon(today), settings, {}, lambda _: None), "")
                 self.assert_no_posts(fake)
 
+    def test_other_calendar_starts_use_local_days_before_each_write(self):
+        for derive, after in ((False, False), (True, False), (True, True)):
+            for start, allowed in (("2026-08-31T22:15Z", False), ("2026-08-31T19:15Z", True),
+                                   ("invalid", False), ("2026-09-01T10:00", False)):
+                with self.subTest(derive=derive, after=after, start=start):
+                    app, fake, settings, today, _, store = self.followup_fixture(derive=derive)
+                    settings.timezone = "Europe/Berlin"
+                    month = fake.routes["GET", MONTH_PATH]
+
+                    def calendar(req, month=month, store=store, after=after, start=start):
+                        rows = month(req)
+                        if not after or store.posts:
+                            for row in rows:
+                                if row["date"] == "2026-08-31":
+                                    row["trainingPlanList"] = [{"trainingId": 5010, "title": "Other", "isFinish": 1,
+                                                                "startTime": start, "endTime": "2026-08-31T23:00Z"}]
+                        return rows
+
+                    fake.routes["GET", MONTH_PATH] = calendar
+                    followup.run(app, noon(today), settings, {}, lambda _: None)
+                    self.assertEqual(len(store.posts), int(derive and (allowed or after)))
+                    self.assertEqual(len(fake.calls("POST", fx.RESERVE_PATH)), int(allowed))
+
     def test_ambiguous_today_history_blocks_both_writes(self):
         for malformed in (None, "unknown", {"title": "Other Custom Workout"}, {"startTime": "not a date"}):
             with self.subTest(malformed=malformed):

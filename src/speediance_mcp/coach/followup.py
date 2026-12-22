@@ -15,7 +15,7 @@ from ..speediance.client import SpeedianceError
 from ..tools import calendar, workouts
 from ..tools._template_identity import TemplateRow, positive_id, select_template, template_pair, template_rows
 from ..tools.context import App
-from .activity import _local_time, session_times
+from .activity import _local_time, local_start, session_times
 from .activity import history as read_history
 from .settings import Derive, Jobs
 
@@ -53,16 +53,23 @@ def finished(records: list[tuple[datetime, JsonObject]], settings: Jobs, now: da
     return max(candidates, default=None)
 
 
-def entries(api: SpeedianceAPI, source: Source, last: date) -> Iterator[tuple[date, list[JsonObject]]]:
+def entries(api: SpeedianceAPI, source: Source, last: date, zone: ZoneInfo) -> Iterator[tuple[date, list[JsonObject]]]:
     day = source.day
     months: dict[str, dict[str, JsonObject]] = {}
     while day <= last:
         month = day.strftime("%Y-%m")
         if month not in months:
             months[month] = calendar.checked_month(api, month)
-            if any(text != str(source.day) and positive_id(plan.get("trainingId")) == source.ident
-                   for text, entry in months[month].items() for plan in entry["trainingPlanList"]):
-                raise ValueError("Calendar and history disagree on the source training day.")
+            for text, entry in months[month].items():
+                recorded = date.fromisoformat(text)
+                for plan in entry["trainingPlanList"]:
+                    if recorded != source.day and positive_id(plan.get("trainingId")) == source.ident:
+                        raise ValueError("Calendar and history disagree on the source training day.")
+                    # A different workout can occupy a local day even if filed under a UTC date.
+                    if "startTime" in plan:
+                        local = local_start(plan["startTime"], zone).date()
+                        if local != recorded and (source.day <= recorded <= last or source.day <= local <= last):
+                            raise ValueError("Calendar start conflicts with the local training day.")
         row = months[month].get(str(day))
         if row is None:
             raise ValueError("Incomplete calendar.")
@@ -198,7 +205,7 @@ def run(app: App, now: datetime, settings: Jobs, state: JsonObject, save: Callab
     def occupied() -> bool:
         # The source can disappear or be reclassified between the two writes.
         try:
-            for when, plans in entries(app.api, source, target):
+            for when, plans in entries(app.api, source, target, zone):
                 if when == day:
                     matching = [p for p in plans if positive_id(p.get("trainingId")) == ident]
                     if len(matching) > 1:
