@@ -12,10 +12,12 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from ..models import JsonObject
+from ..tools._common import parse_date
+from ..tools._template_identity import positive_id
+from ..tools.calendar import reservation_flag
 from ..tools.context import App
 from . import followup, watch
 from .settings import Jobs
-from .tools import get_calendar
 
 
 def save(path: Path, state: JsonObject) -> None:
@@ -35,11 +37,28 @@ def save(path: Path, state: JsonObject) -> None:
         Path(temporary).unlink(missing_ok=True)
 
 
+def _completed(row: JsonObject, *, from_history: bool = False) -> bool:
+    if positive_id(row.get("trainingId")) is None or reservation_flag(row.get("belongUserHealth", False)):
+        return False
+    if "isFinish" in row:
+        return reservation_flag(row["isFinish"])
+    # The history feed normally contains completed sessions with no explicit finish flag.
+    return from_history and not reservation_flag(row.get("isReservation", False))
+
+
 def run(app: App, settings: Jobs, role: str, *args: str) -> str:
     if role == "status":
-        day, = args
-        days = get_calendar(app, day[:7])["days"]
-        return "yes" if any(d["date"] == day and d["trainingPlanList"] for d in days) else "no"
+        day_text, = args
+        day = date.fromisoformat(parse_date(day_text))
+        zone = ZoneInfo(settings.timezone)
+        for entry in app.api.calendar(day.strftime("%Y-%m"), require_list=True):
+            if entry.get("date") == day.isoformat() and any(
+                isinstance(plan, dict) and _completed(plan) for plan in entry.get("trainingPlanList") or []
+            ):
+                return "yes"
+        # Use the same buffered date range and local timestamps as the follow-up job.
+        history = followup._history(app.api, day, day, zone)
+        return "yes" if any(_completed(row, from_history=True) for _, row in history) else "no"
     if role not in ("followup", "watch") or args:
         raise ValueError("Unknown job.")
     messages = []

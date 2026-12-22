@@ -77,8 +77,8 @@ def get_workout(app: App, code: str) -> JsonObject:
     return _read_workout(app, select_template(app, code))
 
 
-def _check_copy_action(action: JsonObject, item: LibraryExercise, unit: str) -> None:
-    """Reject prescriptions the display model would silently reinterpret on save."""
+def _check_copy_action(action: JsonObject, item: LibraryExercise, unit: str) -> list[int]:
+    """Reject lossy prescriptions and return the validated rest seconds per set."""
     stored = _preserved(action, item, unit)
     kind = item["kind"]
     expected = "1" if kind == "reps" else "2"
@@ -94,6 +94,11 @@ def _check_copy_action(action: JsonObject, item: LibraryExercise, unit: str) -> 
             raise ToolError("The copy would lose stored resistance settings.")
     if item["unilateral"] and any(v.strip() not in ("1", "2") for v in str(stored.get("leftRight")).split(",")):
         raise ToolError("The copy would assign a side to a set without one.")
+    # _preserved validates both lists and fills a missing field from the other.
+    rests = [int(value) for value in str(stored["breakTime"]).split(",")]
+    if rests != [int(value) for value in str(stored["breakTime2"]).split(",")]:
+        raise ToolError("The stored rest times disagree between breakTime and breakTime2.")
+    return rests
 
 
 def _read_workout(app: App, row: TemplateRow, *, for_copy: bool = False) -> JsonObject:
@@ -121,7 +126,9 @@ def _read_workout(app: App, row: TemplateRow, *, for_copy: bool = False) -> Json
             item = summarize_exercise(raw)
             if for_copy:
                 # Check raw values before sets_for_kind supplies display defaults.
-                _check_copy_action(actions[index], item, app.api.unit)
+                rests = _check_copy_action(actions[index], item, app.api.unit)
+                for stored_set, rest in zip(exercise["sets"], rests, strict=True):
+                    stored_set["rest"] = rest
             exercise["groupId"] = item["groupId"]
             exercise["kind"] = item["kind"]
             exercise["sets"] = sets_for_kind(exercise["kind"], exercise["sets"])

@@ -185,6 +185,49 @@ class TestJobs(unittest.TestCase):
     def assert_no_posts(self, fake):
         self.assertEqual([r.url.path for r in fake.requests if r.method == "POST"], [])
 
+    def test_status_uses_local_day_with_empty_calendar_at_month_boundary(self):
+        from speediance_mcp.coach import jobs
+
+        app, fake = setup(self)
+        settings = self.settings(app.home)
+        settings.timezone = "Europe/Berlin"
+        fake.routes["GET", MONTH_PATH] = []
+        fake.routes["GET", fx.HISTORY_PATH] = fx.history_route([
+            dict(fx.HISTORY[0], startTime="2026-08-31T22:15:00+00:00", endTime="2026-08-31T23:00:00+00:00"),
+        ])
+        for day, expected in (("2026-08-31", "no"), ("2026-09-01", "yes"), ("2026-09-02", "no")):
+            with self.subTest(day=day):
+                self.assertEqual(jobs.run(app, settings, "status", day), expected)
+        self.assert_no_posts(fake)
+
+    def test_status_ignores_health_imports_and_unfinished_reservations(self):
+        from speediance_mcp.coach import jobs
+
+        app, fake = setup(self)
+        settings = self.settings(app.home)
+        fake.routes["GET", fx.HISTORY_PATH] = fx.history_route([
+            dict(fx.HISTORY[0], startTime=f"{DATE}T10:00:00", belongUserHealth="1"),
+            dict(fx.HISTORY[0], startTime=f"{DATE}T11:00:00", trainingId=5010, isReservation=True, isFinish=0),
+        ])
+        fake.routes["GET", MONTH_PATH] = [{"date": DATE, "trainingPlanList": [
+            {"trainingId": 5011, "isReservation": True},
+            {"trainingId": 5012, "isFinish": 0, "isReservation": True},
+            {"trainingId": 5013, "isFinish": 1, "belongUserHealth": True},
+        ]}]
+        self.assertEqual(jobs.run(app, settings, "status", DATE), "no")
+        self.assert_no_posts(fake)
+
+    def test_status_retains_completed_raw_calendar_entries(self):
+        from speediance_mcp.coach import jobs
+
+        app, fake = setup(self)
+        fake.routes["GET", fx.HISTORY_PATH] = []
+        fake.routes["GET", MONTH_PATH] = [{"date": DATE, "trainingPlanList": [
+            {"trainingId": 5010, "isFinish": "1"},
+        ]}]
+        self.assertEqual(jobs.run(app, self.settings(app.home), "status", DATE), "yes")
+        self.assert_no_posts(fake)
+
     def test_today_history_with_an_unrelated_title_blocks_both_writes(self):
         for derive in (False, True):
             with self.subTest(derive=derive):
@@ -250,6 +293,33 @@ class TestJobs(unittest.TestCase):
         store.details["a" * 24]["actionLibraryList"][0]["weights"] = "30,0"
         self.assertIn("Booked", followup.run(app, today, settings, {}, lambda _: None))
         self.assertEqual([float(v) for v in store.posts[0]["actionLibraryList"][0]["weights"].split(",")], [30, 0, 0])
+
+    def test_copy_rejects_conflicting_per_set_rests_before_either_write(self):
+        for alternate in ("60,60", "30,20"):
+            with self.subTest(alternate=alternate):
+                app, fake, settings, today, _, store = self.followup_fixture(derive=True)
+                source = store.details["a" * 24]["actionLibraryList"][0]
+                source.update(breakTime="20,30", breakTime2=alternate)
+                state = {}
+                followup.run(app, today, settings, state, lambda _: None)
+                self.assertEqual(state["status"], "review")
+                self.assert_no_posts(fake)
+
+    def test_copy_preserves_equivalent_or_single_rest_fields(self):
+        sequence = "0,30"
+        for rests in ({"breakTime": sequence, "breakTime2": "00, 030"}, {"breakTime": sequence},
+                      {"breakTime2": sequence}, {"breakTime": sequence, "breakTime2": " "}):
+            with self.subTest(rests=rests):
+                app, fake, settings, today, _, store = self.followup_fixture(derive=True)
+                source = store.details["a" * 24]["actionLibraryList"][0]
+                source.pop("breakTime", None)
+                source.pop("breakTime2", None)
+                source.update(rests)
+                self.assertIn("Booked", followup.run(app, today, settings, {}, lambda _: None))
+                self.assertEqual([r.url.path for r in fake.requests if r.method == "POST"],
+                                 [fx.SAVE_TEMPLATE_PATH, fx.RESERVE_PATH])
+                saved = store.posts[0]["actionLibraryList"][0]
+                self.assertEqual((saved["breakTime"], saved["breakTime2"]), ("0,30,30", "0,30,30"))
 
     def test_copy_rejects_lossy_set_conversions_before_either_write(self):
         for change in ({"completionMethod": "2,2", "countType": "2,2"}, {"completionMethod": "1,2"},
