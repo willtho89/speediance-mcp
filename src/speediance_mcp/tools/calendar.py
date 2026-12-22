@@ -99,16 +99,56 @@ def _booked_template(app: App, date: str, row: TemplateRow) -> bool:
     return target_states == [True]
 
 
+def reservation_flag(value: object) -> bool:
+    if type(value) in (bool, int, str):
+        if value in (True, "true", "1"):
+            return True
+        if value in (False, "false", "0"):
+            return False
+    raise SpeedianceError("Invalid calendar reservation state.")
+
+
+def _confirmed_booking(app: App, date: str, row: TemplateRow) -> bool:
+    """Require the same ID and code after a change, and an explicit, unique calendar day."""
+    ident, code = template_pair(row)
+    if template_pair(select_template(app, code)) != (ident, code):
+        raise SpeedianceError("Template identity changed during reservation.")
+    days = [d.get("trainingPlanList") for d in app.api.calendar(date[:7], require_list=True) if d.get("date") == date]
+    if len(days) != 1 or not isinstance(days[0], list):
+        raise SpeedianceError("Missing or ambiguous target day.")
+    found = None
+    for entry in days[0]:
+        if not isinstance(entry, dict):
+            raise SpeedianceError("Invalid calendar entry.")
+        key, value = positive_id(entry.get("templateId")), entry.get("code")
+        reserved = reservation_flag(entry.get("isReservation"))
+        if (entry.get("templateId") is not None and key is None) or (
+                value is not None and (not valid_code(value) or value != value.strip() or not value.isprintable())):
+            raise SpeedianceError("Invalid calendar identity.")
+        if key == ident or value in (code, str(ident)) or (key is not None and str(key) == code):
+            if found is not None or (key, value) != (ident, code):
+                raise SpeedianceError("Conflicting calendar identities.")
+            found = reserved
+        elif not valid_code(value) and (reserved or key is None):
+            raise SpeedianceError("Incomplete calendar identity.")
+    return found is True
+
+
 @pin_template_scope
 def _reserve_template(app: App, date: str, code: str | int, add: bool) -> JsonObject:
     date = parse_date(date)
     row = select_template(app, code)
     try:
-        app.api.reserve(date, row["code"], int(add))
+        receipt = app.api.reserve(date, row["code"], int(add))
     except SpeedianceError as exc:
         raise template_write_error(app, exc) from exc
     try:
-        booked = _booked_template(app, date, row)
+        if app.coach:
+            if receipt is not None and receipt is not True:
+                raise SpeedianceError("Unexpected reservation acknowledgement.")
+            booked = _confirmed_booking(app, date, row)
+        else:
+            booked = _booked_template(app, date, row)
     except SpeedianceError as exc:
         raise ToolError(f"The calendar could not confirm the template change. {CHECK_BEFORE_RETRY}") from exc
     if booked != add:

@@ -400,6 +400,66 @@ allowlists if clients need different permissions. Keep client confirmation for a
 there is no anonymous HTTP endpoint. Test with your coach privately before
 switching it over. Hosted claude.ai cannot connect to a private-only URL.
 
+## Private training clients
+
+The optional `coach` command serves a single signed-in account directly over mutual TLS.
+Use a dedicated client CA. Every certificate it issues for client authentication grants
+the same access to training data and **write permission**. Keep the port on a trusted network.
+
+```sh
+speediance-mcp coach --public-url https://localhost:8765 --tls-dir /run/tls
+```
+
+Connect to `https://localhost:8765/mcp` with a client certificate and key. The server
+requires `server.crt`, an owner-only `server.key` and `client-ca.crt` in the TLS directory.
+The host defaults to loopback. For Docker, set `--host 0.0.0.0`, publish on a specific
+private interface, and set the public URL and certificate to the origin clients use.
+
+The fixed list exposes 18 reads and eight writes. Clients can create and edit custom workouts,
+schedule and unschedule them, log off-machine training, mark exercises, set preferences and
+remember facts. Deletion, sign-in and local jobs are unavailable over HTTP. The connection check
+omits account identifiers. The training calendar lists completed sessions. Use
+`get_planned_workouts` to see reservations. Only GET requests may retry once. Automatic password
+renewal requires a remembered bike login. A remembered password is stored in plaintext in
+`credentials.json`. Protect this directory and its backups.
+
+### Optional local scheduler on Linux
+
+Only enable `--jobs /run/jobs.json` if you want a local scheduler to trigger these actions.
+Example configuration using invented names and Monday as day 0 follows.
+
+```json
+{
+  "sockets": "/run/training",
+  "state": "/var/lib/training",
+  "timezone": "UTC",
+  "schedule": {"1": "Session A", "3": "Session B"}
+}
+```
+
+Create the state directory and the socket subdirectories `watch`, `followup` and `status`
+with mode 0700 owned by the service user and group. Each has a Unix stream socket named
+`s` during service. A client with the same UID and GID sends one line, closes its write
+side and reads to EOF. A successful response starts with a zero byte followed by UTF-8.
+Calls have no built-in schedule.
+
+* `status` accepts a date (YYYY-MM-DD) within the past seven days or today. It returns
+  `yes`, `no` or `unknown`.
+* `watch` accepts `1`. It compares recent sessions, remembers seen session IDs and can
+  return a short training observation.
+* `followup` accepts `1`. It can **book a workout** following a completed custom session
+  from the schedule and then runs the watch check. An occupied day or an uncertain change
+  stops automatic booking. Keep `followup.json` with the account across restarts. Inspect
+  the app before acting on an unconfirmed result.
+
+An optional `derive` object enables one-time creation of a missing target template. It
+requires `source` and `target` weekday numbers, `unit` and two ordered lists of exercise
+group ID and set count pairs (`expected` and `desired`). The source must match the expected
+order and counts. All exercises must remain, with the original variants and loads. An
+increase in set count duplicates the last set. Omit this option to prevent automatic
+creation. The `messages` object can override the default notification templates in
+`src/speediance_mcp/coach/settings.py`. Keep private settings outside the image.
+
 ## Tools
 
 All weights are in your account's display unit (kg or lb) — nothing is converted.

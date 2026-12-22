@@ -35,6 +35,9 @@ class TemplateOperation[**P, R](Protocol):
 def pin_template_scope[**P, R](fn: TemplateOperation[P, R]) -> TemplateOperation[P, R]:
     @wraps(fn)
     def scoped(app: App, *args: P.args, **kwargs: P.kwargs) -> R:
+        # Renew on a harmless read before pinning. Changing account mid-write is forbidden.
+        if app.coach:
+            app.api.profile()
         with app.api.client.pin_template_scope():
             return fn(app, *args, **kwargs)
     return scoped
@@ -82,8 +85,16 @@ def template_rows(app: App, *, for_creation: bool = False) -> list[TemplateRow]:
             raise ToolError(f"Speediance returned an invalid workout template list. {REFRESH_TEMPLATES}")
         inventory.append({"id": raw_id, "code": code, "name": name if isinstance(name, str) else None,
                           "actionNum": row.get("actionNum")})
-    if for_creation and (len({int(r["id"]) for r in inventory}) != len(inventory)
-                         or len({r["code"] for r in inventory}) != len(inventory)):
+    if app.coach:
+        owners: dict[str, int] = {}
+        for record in inventory:
+            ident, key = template_pair(record)
+            if (ident.bit_length() > 63 or key != key.strip() or len(key) > 256 or not key.isprintable()
+                    or any(owners.setdefault(alias, ident) != ident for alias in (str(ident), key))):
+                raise ToolError(f"Invalid or ambiguous template identity. {REFRESH_TEMPLATES}")
+    if (app.coach or for_creation) and (
+            len({int(r["id"]) for r in inventory}) != len(inventory)
+            or len({r["code"] for r in inventory}) != len(inventory)):
         raise ToolError(f"Speediance returned duplicate workout template identities. {REFRESH_TEMPLATES}")
     return inventory
 
@@ -99,6 +110,8 @@ def identity_is_unique(selected: TemplateRow, rows: list[TemplateRow]) -> bool:
 
 
 def select_template(app: App, handle: object, *, rows: list[TemplateRow] | None = None) -> TemplateRow:
+    if app.coach and isinstance(handle, str) and handle != handle.strip():
+        raise ToolError("Pass the exact template code.")
     if valid_code(handle) or (type(handle) is int and handle > 0):
         exact = str(handle)
         key = exact.strip()

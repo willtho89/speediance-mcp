@@ -75,7 +75,7 @@ def get_workout(app: App, code: str) -> JsonObject:
     Chain and eccentric overload amounts are not available in the template."""
     row = select_template(app, code)
     detail = app.api.template(row["code"])
-    problems = _detail_identity_problems(detail, row, app.api.device_type)
+    problems = _detail_identity_problems(detail, row, app.api.device_type, require_pair=app.coach)
     if problems or detail is None:
         raise ToolError(" ".join(problems))
     workout = read_template(detail)
@@ -285,9 +285,11 @@ def _fact_guard(app: App) -> JsonObject:
     return out
 
 
-def _detail_identity_problems(detail: object, row: TemplateRow, device_type: int) -> list[str]:
+def _detail_identity_problems(detail: object, row: TemplateRow, device_type: int, *, require_pair: bool = False) -> list[str]:
     if not isinstance(detail, dict) or not detail:
         return ["Speediance returned no detail for the listed template."]
+    if require_pair and not {"id", "code"} <= detail.keys():
+        return ["Incomplete template identity."]
     if "id" not in detail and "code" not in detail:
         return ["Template detail has no comparable id or code."]
     expected_id, expected_code = template_pair(row)
@@ -319,7 +321,7 @@ def _receipt_matches(receipt: object, row: TemplateRow, device_type: int, *, pre
 def _verified(app: App, body: JsonObject, row: TemplateRow) -> JsonObject:
     try:
         stored = app.api.template(row["code"])
-        mismatches = _detail_identity_problems(stored, row, app.api.device_type)
+        mismatches = _detail_identity_problems(stored, row, app.api.device_type, require_pair=app.coach)
     except SpeedianceError:
         stored = None
         mismatches = ["Could not read the template detail after saving."]
@@ -391,6 +393,8 @@ def create_workout(app: App, name: str, exercises: list[JsonObject]) -> JsonObje
         raise ToolError(unconfirmed) from exc
     # An edit can change an id while keeping its code, so both identities must be new.
     created = [r for r in rows_after if r["code"] not in before_codes and r.get("name") == name]
+    if app.coach and sum(int(r["id"]) not in before_ids and r["code"] not in before_codes for r in rows_after) != 1:
+        raise ToolError(unconfirmed)
     if len(created) != 1 or int(created[0]["id"]) in before_ids:
         raise ToolError(unconfirmed)
     if not _receipt_matches(receipt, created[0], app.api.device_type):
@@ -422,7 +426,7 @@ def update_workout(
         raise
     except SpeedianceError as exc:
         raise ToolError(f"Could not read the workout template detail. {REFRESH_TEMPLATES}") from exc
-    problems = _detail_identity_problems(detail, row, app.api.device_type)
+    problems = _detail_identity_problems(detail, row, app.api.device_type, require_pair=app.coach)
     if problems or detail is None:
         raise ToolError(f"{' '.join(problems)} {REFRESH_TEMPLATES}")
     try:
