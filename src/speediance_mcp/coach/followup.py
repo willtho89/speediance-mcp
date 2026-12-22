@@ -43,6 +43,8 @@ def finished(records: list[tuple[datetime, JsonObject]], settings: Jobs) -> tupl
         ident = positive_id(row.get("trainingId"))
         if str(row.get("type")) != "5" or row.get("title") not in settings.schedule.values():
             continue
+        if not calendar.completed_session(row, from_history=True):
+            return None
         duration, end_text = positive_id(row.get("trainingTime")), row.get("endTime")
         if not (ident and duration and isinstance(end_text, str) and len(end_text) > 10):
             raise ValueError("Incomplete source session.")
@@ -195,7 +197,7 @@ def run(app: App, today: date, settings: Jobs, state: JsonObject, save: Callable
         return False
 
     _, completed = next(entries(app.api, day, day))
-    if any(str(p.get("trainingId")) == str(ident) and p.get("isFinish") not in (1, "1") for p in completed):
+    if any(str(p.get("trainingId")) == str(ident) and not calendar.completed_session(p) for p in completed):
         return ""
     if any(day < start.date() <= target for start, _ in history) or occupied():
         return mark("occupied")

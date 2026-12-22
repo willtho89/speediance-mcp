@@ -8,7 +8,8 @@ from zoneinfo import ZoneInfo
 
 from ..models import JsonObject
 from ..speediance.routes import MANUAL_TYPE
-from ..tools._common import is_health_import, session_exercises
+from ..tools._common import session_exercises
+from ..tools.calendar import completed_session
 from ..tools.context import App
 from .settings import Jobs, Messages
 
@@ -73,7 +74,7 @@ def review(app: App, today: date, settings: Jobs, state: JsonObject | None) -> t
     zone = ZoneInfo(settings.timezone)
     sessions: dict[int, tuple[datetime, JsonObject]] = {}
     for record in app.api.history(str(today - timedelta(days=35)), str(today)):
-        if is_health_import(record) or str(record.get("type")) == str(MANUAL_TYPE):
+        if not completed_session(record, from_history=True) or str(record.get("type")) == str(MANUAL_TYPE):
             continue
         try:
             ident = int(record["trainingId"])

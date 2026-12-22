@@ -26,6 +26,7 @@ from ..speediance.parsing import (
 from ..speediance.routes import FREE_ROUTE, MANUAL_TYPE
 from ..speediance.writes import MODE_NAMES
 from ._common import is_health_import, other_activity, parse_date, parse_month, session_exercises
+from .calendar import completed_session
 from .context import App
 
 ROWING_GAP_NOTE = ("No per-interval detail for this session: it has no rowing telemetry and isn't a "
@@ -66,7 +67,11 @@ def get_calendar(app: App, month: str) -> JsonObject:
     by_date = {d["date"]: d for d in days}
     for record in app.api.history(first, last):
         date = str(record.get("startTime", ""))[:10]
-        if is_health_import(record):
+        if app.coach:
+            # Inspect the original flags before projecting a history row as finished.
+            if not completed_session(record, from_history=True):
+                continue
+        elif is_health_import(record):
             if date:
                 day = by_date.setdefault(date, {"date": date, "trainingPlanList": []})
                 day.setdefault("otherActivities", []).append(other_activity(record))

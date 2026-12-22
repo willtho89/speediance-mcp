@@ -110,6 +110,16 @@ def reservation_flag(value: object) -> bool:
     raise SpeedianceError("Invalid calendar reservation state.")
 
 
+def completed_session(row: JsonObject, *, from_history: bool = False) -> bool:
+    """Only history can imply a finish, and a reservation alone never does."""
+    if positive_id(row.get("trainingId")) is None or reservation_flag(row.get("belongUserHealth", False)):
+        return False
+    reserved = reservation_flag(row.get("isReservation", False))
+    if "isFinish" in row:
+        return reservation_flag(row["isFinish"])
+    return from_history and not reserved
+
+
 def _confirmed_booking(app: App, date: str, row: TemplateRow) -> bool:
     """Require the same ID and code after a change, and an explicit, unique calendar day."""
     ident, code = template_pair(row)
@@ -133,6 +143,9 @@ def _confirmed_booking(app: App, date: str, row: TemplateRow) -> bool:
         if key == ident or value in (code, str(ident)) or (key is not None and str(key) == code):
             if found is not None or (key, value) != (ident, code):
                 raise SpeedianceError("Conflicting calendar identities.")
+            if (reservation_flag(entry.get("isFinish", False)) or str(entry.get("type", 3)) != "3"
+                    or any(_has_calendar_id(entry, field) for field in ("courseId", "courseReservationId"))):
+                raise SpeedianceError("A completed workout or course cannot confirm a template reservation.")
             found = reserved
         elif not valid_code(value) and (reserved or key is None):
             raise SpeedianceError("Incomplete calendar identity.")

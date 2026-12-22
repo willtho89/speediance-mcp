@@ -101,6 +101,12 @@ def _check_copy_action(action: JsonObject, item: LibraryExercise, unit: str) -> 
     return rests
 
 
+def _active_detail(detail: JsonObject, row: TemplateRow) -> bool:
+    deprecated = detail.get("isDeprecated", False)
+    return (detail.get("name") == row["name"] and type(deprecated) in (int, bool, str)
+            and deprecated in (False, "0", "false"))
+
+
 def _read_workout(app: App, row: TemplateRow, *, for_copy: bool = False) -> JsonObject:
     detail = app.api.template(row["code"])
     problems = _detail_identity_problems(detail, row, app.api.device_type, require_pair=app.coach)
@@ -108,9 +114,7 @@ def _read_workout(app: App, row: TemplateRow, *, for_copy: bool = False) -> Json
         raise ToolError(" ".join(problems))
     actions: list[JsonObject] = []
     if for_copy:
-        deprecated = detail.get("isDeprecated", False)
-        if (detail.get("name") != row["name"] or type(deprecated) not in (int, bool, str)
-                or deprecated not in (False, "0", "false")):
+        if not _active_detail(detail, row):
             raise ToolError("The source template changed or is no longer active.")
         actions = stored_actions(detail)
         _check_preserved_exercise_count(row, len(actions))
@@ -367,6 +371,8 @@ def _verified(app: App, body: JsonObject, row: TemplateRow) -> JsonObject:
     try:
         stored = app.api.template(row["code"])
         mismatches = _detail_identity_problems(stored, row, app.api.device_type, require_pair=app.coach)
+        if app.coach and stored is not None and not mismatches and not _active_detail(stored, row):
+            mismatches.append("The saved template changed name or is no longer active.")
     except SpeedianceError:
         stored = None
         mismatches = ["Could not read the template detail after saving."]

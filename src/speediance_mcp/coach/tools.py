@@ -27,7 +27,7 @@ def get_calendar(app: App, month: str) -> JsonObject:
     for day in result["days"]:
         plans = [_only(p, "trainingId", "title", "type", "trainingTime", "totalCapacity")
                  for p in day.get("trainingPlanList") or []
-                 if isinstance(p, dict) and p.get("trainingId") and p.get("isFinish") in (1, "1")]
+                 if isinstance(p, dict) and calendar.completed_session(p)]
         if plans:
             days.append({"date": day["date"], "trainingPlanList": plans})
     return {**_only(result, "month", "displayUnit"), "days": days}

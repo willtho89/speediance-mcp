@@ -98,7 +98,8 @@ class TestCoach(unittest.TestCase):
     def test_calendar_requires_explicit_day_and_exact_pair(self):
         item = {"templateId": 9001, "code": "a" * 24, "isReservation": True}
         for plans in (None, [item, item], [dict(item, templateId=None)], [dict(item, isReservation=1.0)],
-                      [dict(item, templateId=43)], [dict(item, code="wrong")]):
+                      [dict(item, templateId=43)], [dict(item, code="wrong")], [dict(item, isFinish="1")],
+                      [dict(item, type=1)], [dict(item, courseId=41)], [dict(item, courseReservationId=99)]):
             app, fake = setup(self)
             fake.routes["GET", MONTH_PATH] = [] if plans is None else [{"date": DATE, "trainingPlanList": plans}]
             fake.routes["POST", fx.RESERVE_PATH] = True
@@ -227,6 +228,38 @@ class TestJobs(unittest.TestCase):
         ]}]
         self.assertEqual(jobs.run(app, self.settings(app.home), "status", DATE), "yes")
         self.assert_no_posts(fake)
+
+    def test_coach_uses_original_finish_flags_across_history_consumers(self):
+        from speediance_mcp.coach import jobs
+
+        for flags, done in (({}, True), ({"isFinish": "1"}, True), ({"isReservation": "false"}, True),
+                            ({"isFinish": 0, "isReservation": True}, False), ({"isFinish": False}, False),
+                            ({"isReservation": "1"}, False), ({"belongUserHealth": True, "isFinish": 1}, False)):
+            with self.subTest(flags=flags):
+                app, fake, settings, today, history, _ = self.followup_fixture()
+                history[0].update(flags)
+                self.assertEqual(jobs.run(app, settings, "status", "2026-08-31"), "yes" if done else "no")
+                self.assertEqual(bool(tools.get_calendar(app, "2026-08")["days"]), done)
+                self.assertEqual(watch.review(app, today, settings, None)[0]["seen"], [5000] if done else [])
+                self.assert_no_posts(fake)
+
+    def test_uncertain_or_unfinished_history_never_triggers_automatic_writes(self):
+        for derive in (False, True):
+            for flags in ({"isFinish": 0, "isReservation": True}, {"isReservation": "true"}, {"isFinish": "0"},
+                          {"isFinish": None}, {"isFinish": 1.0}, {"isReservation": "unknown", "isFinish": 1}):
+                with self.subTest(derive=derive, flags=flags):
+                    app, fake, settings, today, history, _ = self.followup_fixture(derive=derive)
+                    history[0].update(flags)
+                    followup.run(app, today, settings, {}, lambda _: None)
+                    self.assert_no_posts(fake)
+
+    def test_unfinished_history_still_blocks_the_target_day(self):
+        for derive in (False, True):
+            app, fake, settings, today, history, _ = self.followup_fixture(derive=derive)
+            history.append(dict(history[0], trainingId=5010, title="Other", startTime=f"{today}T10:00",
+                                isReservation=True, isFinish=0))
+            followup.run(app, today, settings, {}, lambda _: None)
+            self.assert_no_posts(fake)
 
     def test_today_history_with_an_unrelated_title_blocks_both_writes(self):
         for derive in (False, True):
@@ -358,6 +391,20 @@ class TestJobs(unittest.TestCase):
                 store.details["a" * 24].update(change)
                 followup.run(app, today, settings, {}, lambda _: None)
                 self.assert_no_posts(fake)
+
+    def test_conflicting_creation_detail_holds_booking(self):
+        for change in ({"name": "Changed"}, {"isDeprecated": True}):
+            with self.subTest(change=change):
+                app, fake, settings, today, _, store = self.followup_fixture(derive=True)
+                def save(req, store=store, change=change):
+                    receipt = store.save(req)
+                    store.details[store.rows[-1]["code"]].update(change)
+                    return receipt
+                fake.routes["POST", fx.SAVE_TEMPLATE_PATH] = save
+                state = {}
+                followup.run(app, today, settings, state, lambda _: None)
+                self.assertEqual(state["pending_write"]["operation"], "create")
+                self.assertEqual([r.url.path for r in fake.requests if r.method == "POST"], [fx.SAVE_TEMPLATE_PATH])
 
     def test_copy_checks_active_source_at_final_inventory(self):
         for change in ({"name": "Changed"}, {"id": 9101}, {"code": "c" * 24}, {"isDeprecated": True}, None):
