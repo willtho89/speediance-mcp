@@ -96,9 +96,7 @@ def get_athlete_snapshot(app: App, days: int = 14) -> JsonObject:
     }
 
 
-def get_strength_profile(app: App, limit: int = 15, days: int = 90) -> JsonObject:
-    """Per movement trained recently: estimated 1RM (Epley) from its best set, that set, and how the
-    top weight moved across the window. Scans up to the 10 most recent weighted sessions."""
+def strength_movements(app: App, days: int) -> tuple[list[JsonObject], int]:
     rows = [r for r in _recent(app, max(1, int(days))) if (r.get("totalCapacity") or 0) > 0][:MAX_SESSIONS_SCANNED]
     movements: dict[int | str, JsonObject] = {}
     for record in rows:  # newest first
@@ -119,12 +117,20 @@ def get_strength_profile(app: App, limit: int = 15, days: int = 90) -> JsonObjec
             if estimate > entry["estimated1RM"]:
                 entry["estimated1RM"] = round(estimate, 1)
                 entry["bestSet"] = {"date": date, "weight": best["weight"], "reps": best["reps"]}
-    ranked = sorted(movements.values(), key=lambda m: m["estimated1RM"], reverse=True)[:max(1, int(limit))]
+    ranked = sorted(movements.values(), key=lambda m: m["estimated1RM"], reverse=True)
     for entry in ranked:
         latest, oldest = entry.pop("_latest"), entry.pop("_oldest")
         entry["topWeightChange"] = (round(latest - oldest, 1)
                                     if entry["sessions"] > 1 and latest is not None and oldest is not None else None)
-    out = {"displayUnit": app.api.unit, "windowDays": int(days), "sessionsScanned": len(rows), "movements": ranked,
+    return ranked, len(rows)
+
+
+def get_strength_profile(app: App, limit: int = 15, days: int = 90) -> JsonObject:
+    """Per movement trained recently: estimated 1RM (Epley) from its best set, that set, and how the
+    top weight moved across the window. Scans up to the 10 most recent weighted sessions."""
+    movements, scanned = strength_movements(app, days)
+    ranked = movements[:max(1, int(limit))]
+    out = {"displayUnit": app.api.unit, "windowDays": int(days), "sessionsScanned": scanned, "movements": ranked,
            "method": "Estimated 1RM uses the Epley formula, weight x (1 + reps/30), on each movement's best set."}
     if not ranked:
         out["note"] = "No weighted strength sessions in this window."

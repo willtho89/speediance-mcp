@@ -203,6 +203,17 @@ class SpeedianceAPI:
     def _health_get(self, path: str, params: Query | None = None) -> object:
         return self.client.request("GET", path, params=params, allow_password_relogin=False)
 
+    def training_load(self, start: str, end: str) -> list[JsonObject]:
+        data = self._health_get("/api/mobile/userHealth/trainingLoad/dateRange",
+                                {"startDate": start, "endDate": end})
+        rows = _rows(data)
+        if data and not rows:
+            raise SpeedianceError("Speediance returned no usable training load records.")
+        return rows
+
+    def strength_score(self) -> JsonObject:
+        return _object(self._health_get("/api/app/strengthScore/summary"))
+
     def physical_condition(self, date: str) -> JsonObject:
         return _object(self._health_get("/api/mobile/userHealth/physicalCondition/detailByDate", {"dateStr": date}))
 

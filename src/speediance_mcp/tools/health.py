@@ -3,11 +3,17 @@ from __future__ import annotations
 import datetime as dt
 from collections.abc import Callable
 from functools import partial
+from typing import Annotated, Literal, TypedDict
+
+from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import Field
 
 from ..models import JsonObject
 from ..speediance import health
 from ..speediance.client import AuthExpired, SpeedianceError
+from ..speediance.parsing import nonnegative, whole_number
 from ._common import parse_date
+from .coaching import strength_movements
 from .context import App
 
 MAX_TREND_DAYS = 14
@@ -121,3 +127,100 @@ def get_body_metrics(app: App) -> JsonObject:
     body = health.body_metrics(_feed(feeds, "bodyMetrics", app.api.body_metrics, {}))
     scores = health.scores(_feed(feeds, "scores", app.api.health_scores, {}))
     return {"displayUnit": app.api.unit, "body": body, "scores": scores, "feeds": feeds}
+
+
+class LoadDay(TypedDict):
+    date: str
+    load: float | None
+    unit: str | None
+    trainingCount: int | None
+    recommendMin: float | None
+    recommendMax: float | None
+    status: Literal["below", "within", "above"] | None
+
+
+class LoadTrend(TypedDict):
+    daysWithData: int
+    days: list[LoadDay]
+
+
+def _text(value: object) -> str | None:
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _load_day(date: str, row: JsonObject) -> LoadDay:
+    load = nonnegative(row.get("trainingLoadValue"))
+    low = nonnegative(row.get("recommendMin"))
+    high = nonnegative(row.get("recommendMax"))
+    status: Literal["below", "within", "above"] | None = None
+    if load is not None and low is not None and high is not None and low <= high and high > 0:
+        status = "below" if load < low else "above" if load > high else "within"
+    return {"date": date, "load": load, "unit": _text(row.get("trainingLoadUnit")),
+            "trainingCount": whole_number(row.get("trainingCount")), "recommendMin": low,
+            "recommendMax": high, "status": status}
+
+
+def get_training_load_trend(
+    app: App, days: Annotated[int, Field(strict=True, ge=1, le=90)] = 28,
+) -> LoadTrend:
+    """Daily training load through today (1 to 90 days), oldest first. Compare each value
+    with Speediance's recommended range for that day. A missing load is unknown, even when
+    adjacent dates have data. Check each day's unit before comparing values."""
+    if type(days) is not int or not 1 <= days <= 90:
+        raise ToolError("days must be a whole number between 1 and 90.")
+    today = app.api.today()
+    dates = [(today - dt.timedelta(days=i)).isoformat() for i in reversed(range(days))]
+    rows = app.api.training_load(dates[0], dates[-1])
+    by_date = {r["dateStr"]: r for r in rows if isinstance(r.get("dateStr"), str) and r["dateStr"] in dates}
+    if rows and not by_date:
+        raise SpeedianceError("Speediance returned no training load dates in the requested range.")
+    trend = [_load_day(day, by_date.get(day, {})) for day in dates]
+    return {"daysWithData": sum(day["load"] is not None for day in trend), "days": trend}
+
+
+class RegionScore(TypedDict):
+    score: float | None
+    actionName: str | None
+    oneRepMax: float | None
+    estimated1RM: float | None
+
+
+class StrengthAssessment(TypedDict):
+    displayUnit: str
+    totalScore: float | None
+    scoreUpdateTime: str | None
+    upperLowerImbalance: bool | None
+    weakSide: str | None
+    regions: dict[str, RegionScore]
+    sessionsScanned: int
+
+
+def get_strength_assessment(app: App, compare_recent: bool = False) -> StrengthAssessment:
+    """Speediance's current strength scores and reported oneRepMax by region. Set compare_recent
+    to also show estimated1RM from the best set (Epley) in up to 10 recent weighted sessions
+    over 90 days. Only uniquely matching exercise names get an estimate. Assessment dates may differ."""
+    data = app.api.strength_score()
+    regions: dict[str, RegionScore] = {}
+    for key in ("chest", "legs", "back", "shoulder"):
+        region = data.get(key)
+        if not isinstance(region, dict) or not region:
+            continue
+        score = nonnegative(region.get("score"))
+        maximum = nonnegative(region.get("oneRepMax")) or None
+        name = _text(region.get("actionName"))
+        if score is not None or maximum is not None or name:
+            regions[key] = {"score": score, "actionName": name, "oneRepMax": maximum, "estimated1RM": None}
+
+    scanned = 0
+    if compare_recent and any(r["actionName"] for r in regions.values()):
+        movements, scanned = strength_movements(app, days=90)
+        for entry in regions.values():
+            if name := entry["actionName"]:
+                matches = [m for m in movements if m["name"].strip().casefold() == name.casefold()]
+                if len(matches) == 1:
+                    entry["estimated1RM"] = matches[0]["estimated1RM"]
+    imbalance = data.get("upperLowerImbalance")
+    return {"displayUnit": app.api.unit, "totalScore": nonnegative(data.get("totalScore")),
+            "scoreUpdateTime": _text(data.get("scoreUpdateTime")),
+            "upperLowerImbalance": imbalance if isinstance(imbalance, bool) else None,
+            "weakSide": _text(data.get("weakSide")), "regions": regions, "sessionsScanned": scanned}

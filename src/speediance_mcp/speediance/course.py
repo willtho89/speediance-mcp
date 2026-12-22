@@ -2,26 +2,10 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Sequence
 
 from ..models import JsonObject
-from .parsing import kind_of
-
-
-def _number(value: object) -> float | None:
-    if not isinstance(value, (str, int, float)) or isinstance(value, bool):
-        return None
-    try:
-        number = float(value)
-    except (ValueError, OverflowError):
-        return None
-    return number if math.isfinite(number) and number >= 0 else None
-
-
-def _whole(value: object) -> int | None:
-    number = _number(value)
-    return int(number) if number is not None and float(number).is_integer() else None
+from .parsing import kind_of, nonnegative, whole_number
 
 
 def _column(value: object) -> Sequence[object]:
@@ -45,14 +29,14 @@ def _sets(action: JsonObject, kind: str | None) -> list[JsonObject]:
     key = {"reps": "reps", "timed": "seconds", "level": "seconds"}.get(kind or "", "count")
     rows = []
     for i, raw in enumerate(counts):
-        count = _whole(raw)
+        count = whole_number(raw)
         if count is None:
             continue  # Preserve the indices of the remaining sets across CSV columns.
-        side = _whole(_at(sides, i))
-        row = {key: count, "weight": _number(_at(weights, i)),
-               "side": side if side in (1, 2) else None, "rest": _whole(_at(rests, i))}
+        side = whole_number(_at(sides, i))
+        row = {key: count, "weight": nonnegative(_at(weights, i)),
+               "side": side if side in (1, 2) else None, "rest": whole_number(_at(rests, i))}
         if kind == "level":
-            row["level"] = _whole(_at(levels, i))
+            row["level"] = whole_number(_at(levels, i))
         rows.append(row)
     return rows
 

@@ -15,6 +15,21 @@ from ..models import Exercise, ExerciseKind, JsonObject, ParsedSession, SetLog
 from .routes import FREE_ROUTE
 
 
+def nonnegative(value: object) -> float | None:
+    if not isinstance(value, (str, int, float)) or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+
+def whole_number(value: object) -> int | None:
+    number = nonnegative(value)
+    return int(number) if number is not None and float(number).is_integer() else None
+
+
 def _num(value: object) -> float | None:
     if not isinstance(value, (int, float, str)):
         return None
