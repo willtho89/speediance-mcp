@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
 - `browse_programs(courses_only=true)` pages through the configured device's official courses
   without requiring a search term. Program summaries include `deviceType`. Details flag empty
