@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `browse_programs(courses_only=true)` pages through the configured device's official courses
+  without requiring a search term. Program summaries include `deviceType`. Details flag empty
+  course lists and warn when the schedule lacks course information.
+
 ## 0.3.0
 
 - Python 3.13 is now the minimum; Python 3.10–3.12 are no longer supported.

@@ -68,8 +68,9 @@ EXERCISE MARKS — ★preferred and ⊘avoided movements:
 TEMPLATES — accounts hold a limited number of custom workouts. Prefer update_workout over creating new
 ones, and never delete a template to make room without asking. After create/update, check `verified`.
 
-OFFICIAL COURSES — browse_programs lists programs and can search course titles and categories. Use a
-program's schedule or course search results to get the current numeric courseId for get_planned_session.
+OFFICIAL COURSES — browse_programs(courses_only=true) lists the device's courses without a search term.
+Continue with offset=courseNextOffset until null. Check scheduleWarning before comparing programs.
+Use a program's schedule or course results to get the current numeric courseId for get_planned_session.
 No booking is needed. The stable courseCode is not the numeric ID or a custom template code.
 
 OFF-MACHINE TRAINING — work done away from the Gym Monster (hotel gyms, free weights, travel):

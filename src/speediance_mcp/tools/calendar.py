@@ -218,42 +218,82 @@ def _course_row(c: JsonObject) -> JsonObject:
             "difficulty": c.get("difficultyId")}
 
 
-def _schedule(program: JsonObject) -> list[JsonObject]:
+def _schedule(program: JsonObject) -> JsonObject:
     weeks = program.get("exclusivePlanWeekList")
-    if not isinstance(weeks, list):
-        return []
-    return [{"week": n, "days": [
-        {"day": day.get("day"), "courses": [_course_row(c) for c in _dict_rows(day.get("courseList"))]}
-        for day in _dict_rows(week.get("exclusivePlanDayList"))
-    ]} for n, week in enumerate(weeks, 1) if isinstance(week, dict)]
+    schedule = []
+    has_courses = False
+    has_empty_list = False
+    for n, week in enumerate(weeks if isinstance(weeks, list) else [], 1):
+        if not isinstance(week, dict):
+            continue
+        days = []
+        for day in _dict_rows(week.get("exclusivePlanDayList")):
+            courses = [_course_row(c) for c in _dict_rows(day.get("courseList"))]
+            row: JsonObject = {"day": day.get("day"), "courses": courses}
+            if courses:
+                has_courses = True
+            elif "courseList" in day:
+                # The API can omit courseList on alternate days but send [] on every training day.
+                row["emptyCourseList"] = True
+                has_empty_list = True
+            days.append(row)
+        schedule.append({"week": n, "days": days})
+    result: JsonObject = {"schedule": schedule}
+    if not has_courses:
+        result["scheduleWarning"] = "Speediance returned no courses for this program. Its sessions are unknown."
+    elif has_empty_list:
+        result["scheduleWarning"] = "Some days have empty or unreadable course lists. Do not assume rest days."
+    return result
 
 
 def _next_offset(count: int, end: int) -> int | None:
     return end if end < count else None
 
 
+def _course_page(app: App, needle: str, offset: int, end: int) -> JsonObject:
+    matches = []
+    for course in app.api.courses():
+        categories = _categories(course)
+        if (not needle or needle in str(course.get("courseTitle") or "").lower()
+                or needle == str(course.get("code") or "").lower()
+                or any(needle in name.lower() for name in categories)):
+            matches.append({**_course_row(course), "categories": categories})
+    return {"courseCount": len(matches), "courses": matches[offset:end],
+            "courseNextOffset": _next_offset(len(matches), end)}
+
+
 def browse_programs(app: App, query: str = "", program_id: int = 0,
                     offset: Annotated[int, Field(strict=True, ge=0)] = 0,
-                    limit: Annotated[int, Field(strict=True, ge=1, le=100)] = 50) -> JsonObject:
-    """Browse official programs and, with a search query, courses by title, category or exact courseCode.
+                    limit: Annotated[int, Field(strict=True, ge=1, le=100)] = 50,
+                    courses_only: Annotated[bool, Field(strict=True)] = False) -> JsonObject:
+    """Browse official programs or list all official courses for the configured device with courses_only=true.
 
+    A blank query normally lists programs across devices. A query searches programs and courses
+    (title, category or exact courseCode). Set courses_only=true to skip programs in either case.
     In list mode, offset is zero-based and limit is 1–100 per list (default 50).
-    Use nextOffset or courseNextOffset to continue the corresponding list with the same query.
-    With program_id, returns details, structure and a week/day schedule with courseCode and courseId.
+    Repeat with the same options and offset=nextOffset or courseNextOffset until null.
+    List available=false can still have a readable schedule. Use program_id to check the details
+    and pass courseId to get_planned_session.
+    Check scheduleWarning before comparing programs. Empty course lists do not establish rest days.
     """
     if type(offset) is not int or offset < 0:
         raise ToolError("offset must be a non-negative integer.")
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ToolError("limit must be an integer from 1 through 100.")
+    if type(courses_only) is not bool or (courses_only and program_id):
+        raise ToolError("courses_only must be a boolean and cannot be true with program_id.")
     if program_id:
         program = app.api.program(program_id)
         if not isinstance(program, dict) or not program:
             raise ToolError(f"No program with id {program_id}.")
         return {"program": _scalars(program),
                 "structure": {k: _names(v) for k, v in program.items() if isinstance(v, list)},
-                "schedule": _schedule(program)}
+                **_schedule(program)}
     needle = str(query or "").lower().strip()
+    end = offset + limit
     try:
+        if courses_only:
+            return _course_page(app, needle, offset, end)
         programs = app.api.programs()
     except CatalogPageError as exc:
         raise ToolError(str(exc)) from exc
@@ -264,23 +304,14 @@ def browse_programs(app: App, query: str = "", program_id: int = 0,
             continue
         rows.append({"id": p.get("id"), "name": name, "description": description[:240],
                      "weeks": p.get("weekCount"), "sessionsPerWeek": p.get("weekTrainingFrequency"),
-                     "difficulty": p.get("difficultyId"), "available": p.get("isPermission")})
-    end = offset + limit
+                     "difficulty": p.get("difficultyId"), "available": p.get("isPermission"),
+                     "deviceType": p.get("deviceType")})
     result = {"count": len(rows), "programs": rows[offset:end], "nextOffset": _next_offset(len(rows), end)}
     if needle:
         try:
-            courses = app.api.courses()
+            result.update(_course_page(app, needle, offset, end))
         except AuthExpired:
             raise
-        except (CatalogPageError, SpeedianceError):
+        except SpeedianceError:
             return {**result, "courseSearchError": "Could not read the course catalog. The program results are complete."}
-        matches = []
-        for course in courses:
-            categories = _categories(course)
-            if (needle in str(course.get("courseTitle") or "").lower()
-                    or needle == str(course.get("code") or "").lower()
-                    or any(needle in name.lower() for name in categories)):
-                matches.append({**_course_row(course), "categories": categories})
-        result.update(courseCount=len(matches), courses=matches[offset:end],
-                      courseNextOffset=_next_offset(len(matches), end))
     return result

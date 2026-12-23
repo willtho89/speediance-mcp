@@ -1,11 +1,14 @@
 """Offline catalog pagination and official course reads."""
 
+import asyncio
+import json
 import unittest
 from typing import Any
 from unittest.mock import patch
 
 from mcp.server.mcpserver.exceptions import ToolError
 
+from speediance_mcp.server import build_server
 from speediance_mcp.tools.calendar import browse_programs
 from tests.helpers import make_app
 
@@ -23,6 +26,34 @@ def pages(rows):
 
 
 class TestPagination(unittest.TestCase):
+    def test_registered_courses_only_lists_all_device_courses_without_program_requests(self):
+        rows = [{"id": i, "courseTitle": f"Workout {i}"} for i in range(1, 103)]
+        rows[0] = {"id": 1}
+        app, fake = make_app(self, {("GET", COURSES): pages(rows)})
+        server = build_server(app, allowed_tools=["browse_programs"])
+
+        def page(offset):
+            result = asyncio.run(server.call_tool("browse_programs", {
+                "courses_only": True, "limit": 100, "offset": offset,
+            }))
+            self.assertFalse(result.is_error)
+            return json.loads(result.content[0].text)
+
+        first = page(0)
+        self.assertNotIn("programs", first)
+        self.assertEqual((first["courseCount"], first["courseNextOffset"]), (102, 100))
+        last = page(first["courseNextOffset"])
+        self.assertIsNone(last["courseNextOffset"])
+        self.assertEqual([c["courseId"] for c in first["courses"] + last["courses"]], list(range(1, 103)))
+        filtered = browse_programs(app, query="workout 102", courses_only=True)
+        self.assertEqual([c["courseId"] for c in filtered["courses"]], [102])
+        self.assertEqual({(r.method, r.url.path) for r in fake.requests}, {("GET", COURSES)})
+
+    def test_courses_only_reports_a_failed_feed_instead_of_an_empty_page(self):
+        app, _ = make_app(self, {("GET", COURSES): {"unexpected": []}})
+        with self.assertRaisesRegex(ToolError, "invalid"):
+            browse_programs(app, courses_only=True)
+
     def test_course_feed_failure_does_not_hide_existing_program_matches(self):
         app, _ = make_app(self, {("GET", PROGRAMS): [{"id": 77, "name": "Strength"}],
                                  ("GET", COURSES): {"unexpected": []}})
@@ -88,7 +119,8 @@ class TestPagination(unittest.TestCase):
     def test_bad_arguments_are_rejected_before_fetching(self):
         app, fake = make_app(self, {})
         invalid: list[dict[str, Any]] = [{"offset": -1}, {"offset": True}, {"limit": 0},
-                                         {"limit": 101}, {"limit": 2.5}]
+                                         {"limit": 101}, {"limit": 2.5}, {"courses_only": 1},
+                                         {"courses_only": True, "program_id": 77}]
         for args in invalid:
             with self.subTest(args=args), self.assertRaises(ToolError):
                 browse_programs(app, **args)
@@ -143,3 +175,29 @@ class TestPagination(unittest.TestCase):
                 found = browse_programs(app, code)
                 self.assertEqual(found["courseCount"], 1)
                 self.assertEqual(found["courses"][0]["courseId"], 2577)
+
+
+class TestSchedule(unittest.TestCase):
+    def test_empty_training_days_are_distinct_from_omitted_lists(self):
+        days = [{"day": 1, "courseList": []}, {"day": 2}, {"day": 3, "courseList": []}]
+        program = {"id": 77, "deviceType": 1001, "exclusivePlanWeekList": [{"exclusivePlanDayList": days}]}
+        app, fake = make_app(self, {("GET", PROGRAM): program, ("GET", PROGRAMS): [program]})
+        self.assertEqual(browse_programs(app)["programs"][0]["deviceType"], 1001)
+        result = browse_programs(app, program_id=77)
+        self.assertIn("no courses", result["scheduleWarning"])
+        self.assertEqual(result["schedule"][0]["days"], [
+            {"day": 1, "courses": [], "emptyCourseList": True},
+            {"day": 2, "courses": []},
+            {"day": 3, "courses": [], "emptyCourseList": True},
+        ])
+        self.assertEqual([r.url.path for r in fake.requests], [PROGRAMS, PROGRAM])
+
+    def test_partial_schedule_retains_courses_and_normal_schedule_has_no_warning(self):
+        days = [{"day": 1, "courseList": [{"id": 12}]}, {"day": 2}]
+        program = {"id": 77, "exclusivePlanWeekList": [{"exclusivePlanDayList": days}]}
+        app, _ = make_app(self, {("GET", PROGRAM): program})
+        self.assertNotIn("scheduleWarning", browse_programs(app, program_id=77))
+        days.append({"day": 3, "courseList": []})
+        result = browse_programs(app, program_id=77)
+        self.assertIn("scheduleWarning", result)
+        self.assertEqual(result["schedule"][0]["days"][0]["courses"][0]["courseId"], 12)
