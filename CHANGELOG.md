@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
 - Added `update_workout_weights` with a preview, stale edit detection, explicit per-exercise
   conversion to Customize, and read-back verification. Template edits now accept movement-wide
