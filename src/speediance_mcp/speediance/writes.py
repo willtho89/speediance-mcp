@@ -460,15 +460,18 @@ def preserve_action(action: JsonObject, *, group_id: int, kind: str, unit: str) 
     return output
 
 
+def _has_timed_set(count_type: object) -> bool:
+    # A scalar library countType can be 2 for reps; string values describe individual sets.
+    return isinstance(count_type, str) and any(v.lstrip("0") == "2" for v in _csv(count_type))
+
+
 def change_weights(
     spec: WorkoutMovement, weights: list[float | None], *, unit: str, switch_to_customize: bool,
 ) -> bool:
     """Edit a preserved action in display units. Return whether the prescription changed."""
     action = spec["storedAction"]
-    # A scalar library countType can be 2 for reps; a per-set time target cannot.
-    count_type = action.get("countType")
-    has_timed_set = isinstance(count_type, str) and any(v.lstrip("0") == "2" for v in _csv(count_type))
-    if (spec["kind"] != "reps" or has_timed_set or any(v != "1" for v in _csv(action.get("completionMethod")))
+    if (spec["kind"] != "reps" or _has_timed_set(action.get("countType"))
+            or any(v != "1" for v in _csv(action.get("completionMethod")))
             or any(v != "0" for v in _csv(action.get("level")))):
         raise ValueError("only repetition exercises take direct weights")
     loads = _csv(action["weights"])
@@ -639,6 +642,11 @@ def verify(body: JsonObject, stored: JsonObject | None, *, preserve: bool = Fals
                 problems.append(f"{label}: stored {key} {g.get(key)!r} is invalid for {stored_count} sets")
                 continue
             sent_parts, got_parts = _csv(s.get(key)), _csv(g.get(key))
+            if (preserve and key == "countType" and sent_parts
+                    and _has_timed_set(s.get(key)) != _has_timed_set(g.get(key))):
+                problems.append(f"{label}: countType changed timed-set meaning "
+                                f"(sent {s.get(key)!r}, stored {g.get(key)!r})")
+                continue
             other_rest = {"breakTime": "breakTime2", "breakTime2": "breakTime"}.get(key)
             if other_rest and not got_parts and sent_parts == _csv(s.get(other_rest)):
                 got_parts = _csv(g.get(other_rest))  # older detail omits the duplicate rest field

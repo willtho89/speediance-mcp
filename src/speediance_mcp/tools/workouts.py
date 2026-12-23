@@ -447,8 +447,9 @@ def _save_update(
         _check_preserved_exercise_count(latest_row, preserved_count)
     if snapshot is not None:
         fresh = app.api.template(row["code"])
+        # Compare the JSON representation so Python's 1 == True cannot hide a type change.
         if (fresh is None or _detail_identity_problems(fresh, row, app.api.device_type)
-                or _weight_snapshot(fresh) != snapshot):
+                or json.dumps(_weight_snapshot(fresh), sort_keys=True) != json.dumps(snapshot, sort_keys=True)):
             raise ToolError("The template changed before saving. Preview the weights again.")
     before_codes = {r["code"] for r in latest}
     try:

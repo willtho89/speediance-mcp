@@ -181,6 +181,42 @@ class TestWorkoutWeights(unittest.TestCase):
             self.call(dry_run=False, preview_token=token)
         self.assertEqual(self.store.posts, [])
 
+    def test_last_detail_read_rejects_type_changes_in_any_exercise(self):
+        self.action.update(completionMethod=1, counterweight=0, counterweight2=0, capacity=0)
+        self.detail["actionLibraryList"].append(dict(self.action, sort=2))
+        self.store.rows[0]["actionNum"] = 2
+        token = self.call()["preview_token"]
+        for index in (0, 1):
+            for key, value in (("completionMethod", True), ("counterweight", False),
+                               ("counterweight2", False), ("capacity", 0.0)):
+                with self.subTest(exercise=index + 1, key=key):
+                    fresh = copy.deepcopy(self.detail)
+                    fresh["actionLibraryList"][index][key] = value
+                    reads = iter([self.detail, fresh])
+                    self.fake.routes["GET", fx.TEMPLATE_DETAIL_PATH] = (
+                        lambda req, reads=reads: next(reads, self.store.details[CODE])
+                    )
+                    before = len(self.fake.calls("GET", fx.TEMPLATE_DETAIL_PATH))
+                    with self.assertRaisesRegex(ToolError, "changed before saving"):
+                        self.call(dry_run=False, preview_token=token)
+                    self.assertEqual(len(self.fake.calls("GET", fx.TEMPLATE_DETAIL_PATH)) - before, 2)
+                    self.assertEqual(self.fake.calls("POST", fx.SAVE_TEMPLATE_PATH), [])
+
+    def test_last_detail_read_accepts_media_url_change(self):
+        self.action.update(completionMethod=1, counterweight=0, counterweight2=0, videoUrl="https://example.test/old")
+        token = self.call()["preview_token"]
+        fresh = copy.deepcopy(self.detail)
+        fresh["actionLibraryList"][0]["videoUrl"] = "https://example.test/new"
+        reads = iter([self.detail, fresh])
+        self.fake.routes["GET", fx.TEMPLATE_DETAIL_PATH] = lambda req: next(reads, self.store.details[CODE])
+        result = self.call(dry_run=False, preview_token=token)
+        self.assertIs(result["verified"], True)
+        self.assertIs(result["saved"], True)
+        self.assertEqual(len(self.fake.calls("GET", fx.TEMPLATE_DETAIL_PATH)), 4)
+        self.assertEqual(len(self.fake.calls("POST", fx.SAVE_TEMPLATE_PATH)), 1)
+        sent, = self.store.posts[0]["actionLibraryList"]
+        self.assertNotIn("videoUrl", sent)
+
     def test_preview_cannot_cross_accounts(self):
         token = self.call()["preview_token"]
         other, fake = make_app(self, self.store.routes(), creds=dataclasses.replace(KG_CREDS, user_id="2002"))
@@ -196,14 +232,14 @@ class TestWorkoutWeights(unittest.TestCase):
             self.call()
         self.assertEqual(self.store.posts, [])
 
-    def assert_readback_mismatch(self, mutate, reason):
+    def assert_readback_mismatch(self, mutate, reason, *, changes=None):
         def save(req):
             receipt = self.store.save(req)
             mutate(self.store.rows[0], self.store.details[CODE])
             return receipt
 
         self.fake.routes["POST", fx.SAVE_TEMPLATE_PATH] = save
-        result = self.apply()
+        result = self.apply(changes)
         self.assertIs(result["verified"], False)
         self.assertIsNone(result["saved"])
         self.assertRegex(" ".join(result["mismatches"]), reason)
@@ -228,6 +264,37 @@ class TestWorkoutWeights(unittest.TestCase):
             lambda row, detail: detail["actionLibraryList"][0].update(countType="2"),
             r"countType.*'2'.*2 sets",
         )
+
+    def test_readback_rejects_single_set_library_count_type_becoming_timed(self):
+        self.action.update(completionMethod=1, countType=2, setsAndReps="12", weights="30.0",
+                           level="0", leftRight="0", breakTime2="60")
+        self.assert_readback_mismatch(
+            lambda row, detail: detail["actionLibraryList"][0].update(countType="2"),
+            r"countType.*timed",
+            changes=[{**CHANGE, "weights": [9.5]}],
+        )
+
+    def test_readback_rejects_single_timed_set_becoming_library_count_type(self):
+        timed = dict(self.action, sort=2, actionLibraryId=9000, completionMethod=1, countType="2",
+                     setsAndReps="30", weights="0", level="0", leftRight="0", breakTime2="60", capacity=0)
+        self.detail["actionLibraryList"].append(timed)
+        self.store.rows[0]["actionNum"] = 2
+        self.assert_readback_mismatch(
+            lambda row, detail: detail["actionLibraryList"][1].update(countType=2), r"countType.*timed",
+        )
+
+    def test_readback_accepts_unchanged_single_set_count_types(self):
+        self.action.update(completionMethod=1, countType=2, setsAndReps="12", weights="30.0",
+                           level="0", leftRight="0", breakTime2="60")
+        timed = dict(self.action, sort=2, actionLibraryId=9000, countType="2", setsAndReps="30",
+                     weights="0", capacity=0)
+        self.detail["actionLibraryList"].append(timed)
+        self.store.rows[0]["actionNum"] = 2
+        result = self.apply([{**CHANGE, "weights": [9.5]}])
+        self.assertIs(result["verified"], True)
+        self.assertIs(result["saved"], True)
+        post, = self.store.posts
+        self.assertEqual([a["countType"] for a in post["actionLibraryList"]], [2, "2"])
 
     def test_readback_accepts_missing_counts_and_library_integers(self):
         self.store.rows[0].pop("actionNum")
