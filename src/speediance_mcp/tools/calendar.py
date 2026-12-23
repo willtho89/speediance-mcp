@@ -231,9 +231,14 @@ def _schedule(program: JsonObject) -> JsonObject:
             courses = []
             for raw_course in _dict_rows(day.get("courseList")):
                 course = _course_row(raw_course)
-                if any(
-                    value is not None and (not isinstance(value, str) or value.strip())
-                    for value in course.values()
+                title, minutes, difficulty = course["title"], course["minutes"], course["difficulty"]
+                # Exact numeric types exclude bool, which otherwise passes isinstance(value, int).
+                if (
+                    course["courseId"] is not None
+                    or (isinstance(title, str) and title.strip())
+                    or valid_code(course["courseCode"])
+                    or (type(minutes) in (int, float) and 0 <= minutes < float("inf"))
+                    or (type(difficulty) is int and difficulty >= 0)
                 ):
                     courses.append(course)
             row: JsonObject = {"day": day.get("day"), "courses": courses}

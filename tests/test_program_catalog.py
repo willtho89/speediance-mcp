@@ -178,7 +178,13 @@ class TestPagination(unittest.TestCase):
 
 
 class TestSchedule(unittest.TestCase):
-    placeholders = ({}, {"courseTitle": ""}, {"courseTitle": " \t"}, {"code": ""}, {"code": "\n "})
+    placeholders = (
+        {}, {"courseTitle": ""}, {"courseTitle": " \t"}, {"code": ""}, {"code": "\n "},
+        {"courseTitle": []}, {"courseTitle": 42}, {"code": {"label": "not a code"}}, {"code": 17},
+        {"courseTitle": False}, {"code": True}, {"id": True}, {"id": 0},
+        {"durationMinute": [15]}, {"durationMinute": True}, {"durationMinute": "unknown"},
+        {"difficultyId": {"level": 2}}, {"difficultyId": False}, {"difficultyId": "unknown"},
+    )
 
     def test_placeholder_only_schedule_warns_that_no_courses_were_returned(self):
         for placeholder in self.placeholders:
@@ -220,6 +226,28 @@ class TestSchedule(unittest.TestCase):
         (day,) = result["schedule"][0]["days"]
         self.assertNotIn("emptyCourseList", day)
         self.assertEqual([(c["courseId"], c["title"]) for c in day["courses"]], [(12, None), (None, "Warmup")])
+
+    def test_readable_partial_fields_each_keep_the_course(self):
+        days = [{"day": 1, "courseList": [
+            {"id": 12}, {"courseTitle": "Warmup"}, {"code": "c" * 24},
+            {"durationMinute": 15}, {"durationMinute": 12.5}, {"difficultyId": 2},
+        ]}, {"day": 2}]
+        program = {"id": 77, "exclusivePlanWeekList": [{"exclusivePlanDayList": days}]}
+        app, _ = make_app(self, {("GET", PROGRAM): program})
+
+        result = browse_programs(app, program_id=77)
+
+        self.assertNotIn("scheduleWarning", result)
+        scheduled, omitted = result["schedule"][0]["days"]
+        self.assertNotIn("emptyCourseList", scheduled)
+        self.assertEqual(omitted, {"day": 2, "courses": []})
+        self.assertEqual([
+            {key: value for key, value in course.items() if value is not None}
+            for course in scheduled["courses"]
+        ], [
+            {"courseId": 12}, {"title": "Warmup"}, {"courseCode": "c" * 24},
+            {"minutes": 15}, {"minutes": 12.5}, {"difficulty": 2},
+        ])
 
     def test_empty_training_days_are_distinct_from_omitted_lists(self):
         days = [{"day": 1, "courseList": []}, {"day": 2}, {"day": 3, "courseList": []}]
