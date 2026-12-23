@@ -440,7 +440,7 @@ data dir; `create_workout` and `update_workout` flag any avoided exercise they w
 | `delete_workout` | Delete a workout |
 | `schedule_workout` | Book a template by `code` or an official course by `course_code` |
 | `unschedule_workout` | Remove a template or official course booking |
-| `browse_programs` | Official program pages, week-by-week schedules and course search |
+| `browse_programs` | Official programs, week-by-week schedules, device course catalog and search |
 | `get_planned_session` | Read prescribed sets without booking; explicit calendar `type` also supports booked and AI routes |
 | `get_preferences` | The coaching memory |
 | `set_preferences` | Goal, training days, session length, load anchors, owned and unusable equipment |
@@ -482,7 +482,21 @@ custom workout write. If the result is uncertain, check the app before retrying.
 response omits the identity, `verified` means a single new template matched the requested
 prescription. The API cannot rule out a concurrent edit or prove who created that template.
 
-**Official course catalog:** `browse_programs(program_id=…)` returns `schedule` (weeks, days and courses).
+**Official course catalog**
+
+Use `browse_programs(courses_only=true, limit=100)` to list all official courses returned for the
+configured device. Repeat with the same options and `offset=courseNextOffset` until that value is
+`null`. An optional `query` filters by title, category or exact course code. This mode skips the
+program feed and cannot be combined with `program_id`.
+
+`browse_programs()` lists programs across device types. Check `deviceType` on each result.
+The list's `available` flag mirrors Speediance's `isPermission` field. Even a program with
+`available=false` can have a readable schedule.
+`browse_programs(program_id=…)` returns `schedule` (weeks, days and courses). Speediance sometimes
+returns a week structure with empty course lists. Check `scheduleWarning` for schedules with no
+courses or individual days with empty or unreadable lists. Those days have `emptyCourseList=true`
+to distinguish them from days where the API omitted the field. Neither proves a rest day.
+
 Each course has a stable `courseCode` and, when valid, a numeric `courseId` for the current version. Pass that
 number to `get_planned_session(course_id=…)`; no booking, calendar lookup or training history is needed.
 Prescriptions are in exercise order, with reps or seconds when the exercise kind is known (`count` otherwise),
@@ -499,7 +513,7 @@ it tells you whether the calendar reflected the change.
 For list/search pages, use `browse_programs(query="strength", offset=0, limit=50)`. The default limit is 50
 per list (range 1–100). `count` and `courseCount` are totals after filtering, not page lengths. Repeat the
 same query with `nextOffset` for programs or `courseNextOffset` for courses; `null` means that list has no
-next page. A blank query lists only programs. List rows without a valid numeric ID are ignored.
+next page. A blank query lists only programs by default. List rows without a valid numeric ID are ignored.
 Counts use fresh summary pages, not individual course details;
 the calls report an error rather than a partial count if upstream pagination stalls or reaches its safety limit.
 Schedules are not paginated. Read-only catalog calls do not automatically sign in again if the login expires.
