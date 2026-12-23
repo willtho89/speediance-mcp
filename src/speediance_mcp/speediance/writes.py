@@ -609,8 +609,11 @@ def sets_for_kind(kind: str, stored_sets: list[JsonObject], default_rest: int = 
     return out
 
 
-def verify(body: JsonObject, stored: JsonObject | None, *, preserve: bool = False) -> list[str]:
-    """Compare what was sent with what Speediance stored. An empty list means verified."""
+def verify(
+    body: JsonObject, stored: JsonObject | None, *, preserve: bool = False,
+    preserved_exercises: frozenset[int] = frozenset(),
+) -> list[str]:
+    """Compare sent and stored prescriptions; check completion form at the given 1-based positions."""
     sent = body["actionLibraryList"]
     got = sorted((stored or {}).get("actionLibraryList") or [], key=lambda a: a.get("sort") or 0)
     if len(sent) != len(got):
@@ -637,22 +640,28 @@ def verify(body: JsonObject, stored: JsonObject | None, *, preserve: bool = Fals
                   ("counterweight2", "RM" if rm_profile is not None else "counterweight2", None))
         count = len(_csv(s["setsAndReps"]))
         stored_count = len(_csv(g.get("setsAndReps")))
+        preserved_exercise = number in preserved_exercises
         for key, desc, default in fields:
-            if preserve and key in _COMPLETION_FIELDS and not _valid_set_field(key, g.get(key), stored_count):
+            strict_completion = key in _COMPLETION_FIELDS and (preserve or preserved_exercise)
+            if strict_completion and not _valid_set_field(key, g.get(key), stored_count):
                 problems.append(f"{label}: stored {key} {g.get(key)!r} is invalid for {stored_count} sets")
                 continue
             sent_parts, got_parts = _csv(s.get(key)), _csv(g.get(key))
-            if (preserve and key == "countType" and sent_parts
+            if (strict_completion and key == "countType" and sent_parts
                     and _has_timed_set(s.get(key)) != _has_timed_set(g.get(key))):
                 problems.append(f"{label}: countType changed timed-set meaning "
                                 f"(sent {s.get(key)!r}, stored {g.get(key)!r})")
+                continue
+            if (preserved_exercise and strict_completion and sent_parts and got_parts
+                    and type(s.get(key)) is not type(g.get(key))):
+                problems.append(f"{label}: {key} changed field form (sent {s.get(key)!r}, stored {g.get(key)!r})")
                 continue
             other_rest = {"breakTime": "breakTime2", "breakTime2": "breakTime"}.get(key)
             if other_rest and not got_parts and sent_parts == _csv(s.get(other_rest)):
                 got_parts = _csv(g.get(other_rest))  # older detail omits the duplicate rest field
             if key in _COMPLETION_FIELDS and _csv(s.get("level")) not in ([], ["0"] * count):
                 default = "2"  # legacy Vita details omit these when using the ordinary timed mode
-            if default is not None and not (preserve and sent_parts):
+            if default is not None and not ((preserve or strict_completion) and sent_parts):
                 sent_parts = sent_parts or [default] * count
                 got_parts = got_parts or [default] * count
             if sent_parts != got_parts:

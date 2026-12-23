@@ -610,6 +610,97 @@ class TestSetModesAndKgWrites(unittest.TestCase):
         self.assertEqual(fake.calls("POST", fx.SAVE_TEMPLATE_PATH), [])
 
 
+class TestUpdateWorkoutReadback(unittest.TestCase):
+    def update_with_readback(self, store, overrides_by_position, **kwargs):
+        routes = store.routes()
+        path = ("GET", fx.TEMPLATE_DETAIL_PATH)
+        original = routes[path]
+
+        def detail(request):
+            row = original(request)
+            if not store.posts:
+                return row
+            row = copy.deepcopy(row)
+            for position, overrides in overrides_by_position.items():
+                row["actionLibraryList"][position].update(overrides)
+            return row
+
+        routes[path] = detail
+        app, fake = make_app(self, routes)
+        result = workouts.update_workout(app, fx.TEMPLATES[0]["code"], **kwargs)
+        self.assertEqual(len(fake.calls("POST", fx.SAVE_TEMPLATE_PATH)), 1)
+        return result
+
+    def test_rename_detects_truncated_completion_fields(self):
+        for field, readback in (("countType", "2"), ("completionMethod", "1")):
+            with self.subTest(field=field):
+                store = TemplateStore()
+                store.details[fx.TEMPLATES[0]["code"]]["actionLibraryList"][0].update(completionMethod=1, countType=2)
+                result = self.update_with_readback(store, {0: {field: readback}}, name="Renamed")
+                self.assertEqual(result["verified"], False, result)
+                self.assertEqual(result["mismatches"], [f"ex 1: stored {field} {readback!r} is invalid for 2 sets"])
+
+    def test_rename_detects_single_set_time_semantics_in_both_directions(self):
+        for original, readback in ((2, "2"), ("2", 2)):
+            with self.subTest(original=original):
+                store = TemplateStore()
+                store.details[fx.TEMPLATES[0]["code"]]["actionLibraryList"][0].update(
+                    setsAndReps="12", weights="30.0", level="0", leftRight="0", breakTime2="60",
+                    completionMethod=1, countType=original,
+                )
+                result = self.update_with_readback(store, {0: {"countType": readback}}, name="Renamed")
+                self.assertEqual(result["verified"], False, result)
+                self.assertEqual(result["mismatches"], [
+                    f"ex 1: countType changed timed-set meaning (sent {original!r}, stored {readback!r})",
+                ])
+
+    def test_rename_detects_single_set_completion_field_form_change(self):
+        for field in ("completionMethod", "countType"):
+            with self.subTest(field=field):
+                store = TemplateStore()
+                store.details[fx.TEMPLATES[0]["code"]]["actionLibraryList"][0].update(
+                    setsAndReps="12", weights="30.0", level="0", leftRight="0", breakTime2="60",
+                    completionMethod=1, countType=1,
+                )
+                result = self.update_with_readback(store, {0: {field: "1"}}, name="Renamed")
+                self.assertEqual(result["verified"], False, result)
+                self.assertEqual(result["mismatches"], [f"ex 1: {field} changed field form (sent 1, stored '1')"])
+
+    def test_rename_verifies_unchanged_integer_and_complete_csv(self):
+        for completion, count in ((1, 2), ("1,1", "1,1")):
+            with self.subTest(completion=completion, count=count):
+                store = TemplateStore()
+                store.details[fx.TEMPLATES[0]["code"]]["actionLibraryList"][0].update(
+                    completionMethod=completion, countType=count,
+                )
+                result = self.update_with_readback(store, {}, name="Renamed")
+                self.assertTrue(result["verified"], result)
+                sent, = store.posts[0]["actionLibraryList"]
+                self.assertEqual((sent["completionMethod"], sent["countType"]), (completion, count))
+
+    def test_mixed_update_checks_only_the_preserved_prescription(self):
+        # The replacement has the same variant as the preserved row but a different prescription.
+        kept = {"actionLibraryId": 3210, "sets": [{"reps": 12, "weight": 30}, {"reps": 10, "weight": 40}]}
+        replacement = {"actionLibraryId": 3210, "sets": [{"reps": 8, "weight": 50}]}
+        for changed in ({}, {"countType": "2"}, {"completionMethod": "1"}):
+            with self.subTest(changed=changed):
+                store = TemplateStore()
+                actions = store.details[fx.TEMPLATES[0]["code"]]["actionLibraryList"]
+                actions[0].update(completionMethod=1, countType=2)
+                actions.append(dict(actions[0], sort=2, weights="35.0,45.0"))
+                store.rows[0]["actionNum"] = 2
+                result = self.update_with_readback(
+                    store, {0: {"countType": 2}, 1: {"completionMethod": 1}, 2: changed},
+                    exercises=[PUSH[2], replacement, kept],
+                )
+                new, replaced, preserved = store.posts[0]["actionLibraryList"]
+                self.assertEqual((new["countType"], replaced["completionMethod"], preserved["countType"]), ("2", "1", 2))
+                self.assertEqual(result["verified"], not changed, result)
+                self.assertEqual(result.get("mismatches", []), [
+                    f"ex 3: stored {field} {value!r} is invalid for 2 sets" for field, value in changed.items()
+                ])
+
+
 class TestRebuildRefusesPresetLoads(unittest.TestCase):
     def store_with(self, **action_overrides):
         store = TemplateStore()

@@ -320,7 +320,10 @@ def _receipt_matches(receipt: object, row: TemplateRow, device_type: int, *, pre
             and ("code" not in receipt or receipt["code"] == code))
 
 
-def _verified(app: App, body: JsonObject, row: TemplateRow, *, preserve: bool = False) -> JsonObject:
+def _verified(
+    app: App, body: JsonObject, row: TemplateRow, *, preserve: bool = False,
+    preserved_exercises: frozenset[int] = frozenset(),
+) -> JsonObject:
     try:
         stored = app.api.template(row["code"])
         mismatches = _detail_identity_problems(stored, row, app.api.device_type)
@@ -336,7 +339,7 @@ def _verified(app: App, body: JsonObject, row: TemplateRow, *, preserve: bool = 
                 if reported is not None and str(reported) != str(count):
                     mismatches.append(f"Template {source} actionNum is {reported!r}, but read-back has {count} exercises.")
         try:
-            mismatches.extend(verify(body, stored, preserve=preserve))
+            mismatches.extend(verify(body, stored, preserve=preserve, preserved_exercises=preserved_exercises))
         except (AttributeError, TypeError, ValueError):
             mismatches.append("Speediance returned a malformed template prescription after saving.")
     out = {**_template_result(body, row), "verified": not mismatches}
@@ -435,6 +438,7 @@ def _read_for_update(app: App, template_id: TemplateHandle) -> tuple[TemplateRow
 def _save_update(
     app: App, template_id: TemplateHandle, row: TemplateRow, body: JsonObject, *,
     keep_name: bool, preserved_count: int | None, snapshot: JsonObject | None = None,
+    preserved_exercises: frozenset[int] = frozenset(),
 ) -> JsonObject:
     new_name = body["name"]
     latest = template_rows(app)
@@ -482,8 +486,10 @@ def _save_update(
     if matching is not None and not _receipt_matches(receipt, matching, app.api.device_type, previous_id=body["id"]):
         problems.append("The save receipt does not match the updated workout template.")
         matching = None
-    out: JsonObject = (_verified(app, body, matching, preserve=snapshot is not None) if matching is not None
-                       else {**_template_result(body, row), "name": None})
+    out: JsonObject = (
+        _verified(app, body, matching, preserve=snapshot is not None, preserved_exercises=preserved_exercises)
+        if matching is not None else {**_template_result(body, row), "name": None}
+    )
     if problems:
         out["verified"] = False
         out["mismatches"] = problems + out.get("mismatches", [])
@@ -525,8 +531,11 @@ def update_workout(
             raise ToolError("Can't safely update: stored totalCapacity is invalid.")
         body["totalCapacity"] = total
 
+    # Match the order of the outgoing action list, including any moved exercises.
+    preserved_exercises = frozenset(i for i, spec in enumerate(specs, 1) if "storedAction" in spec)
     result = _save_update(app, template_id, row, body, keep_name=name is None,
-                          preserved_count=len(unused) if exercises is None else None)
+                          preserved_count=len(unused) if exercises is None else None,
+                          preserved_exercises=preserved_exercises)
     out = {**result, **avoided, **_fact_guard(app)}
     if exercises is not None:
         dropped = [a.get("title") or str(a.get("actionLibraryId")) for a in unused
