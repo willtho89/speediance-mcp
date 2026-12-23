@@ -228,7 +228,11 @@ def _schedule(program: JsonObject) -> JsonObject:
             continue
         days = []
         for day in _dict_rows(week.get("exclusivePlanDayList")):
-            courses = [_course_row(c) for c in _dict_rows(day.get("courseList"))]
+            courses = []
+            for raw_course in _dict_rows(day.get("courseList")):
+                course = _course_row(raw_course)
+                if any(value is not None for value in course.values()):
+                    courses.append(course)
             row: JsonObject = {"day": day.get("day"), "courses": courses}
             if courses:
                 has_courses = True

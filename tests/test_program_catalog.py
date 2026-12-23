@@ -178,6 +178,43 @@ class TestPagination(unittest.TestCase):
 
 
 class TestSchedule(unittest.TestCase):
+    def test_placeholder_only_schedule_warns_that_no_courses_were_returned(self):
+        days = [{"day": 1, "courseList": [{}]}]
+        program = {"id": 77, "exclusivePlanWeekList": [{"exclusivePlanDayList": days}]}
+        app, _ = make_app(self, {("GET", PROGRAM): program})
+
+        result = browse_programs(app, program_id=77)
+
+        self.assertIn("no courses", result.get("scheduleWarning", ""))
+        self.assertEqual(result["schedule"][0]["days"], [
+            {"day": 1, "courses": [], "emptyCourseList": True},
+        ])
+
+    def test_placeholder_only_day_in_partial_schedule_is_flagged(self):
+        days = [{"day": 1, "courseList": [{}]}, {"day": 2, "courseList": [{"id": 12}]}]
+        program = {"id": 77, "exclusivePlanWeekList": [{"exclusivePlanDayList": days}]}
+        app, _ = make_app(self, {("GET", PROGRAM): program})
+
+        result = browse_programs(app, program_id=77)
+
+        self.assertIn("Some days have empty or unreadable course lists", result.get("scheduleWarning", ""))
+        empty_day, valid_day = result["schedule"][0]["days"]
+        self.assertEqual(empty_day, {"day": 1, "courses": [], "emptyCourseList": True})
+        self.assertNotIn("emptyCourseList", valid_day)
+        self.assertEqual([c["courseId"] for c in valid_day["courses"]], [12])
+
+    def test_placeholders_with_readable_courses_do_not_warn(self):
+        days = [{"day": 1, "courseList": [{}, {"id": 12}, {"courseTitle": "Warmup"}]}]
+        program = {"id": 77, "exclusivePlanWeekList": [{"exclusivePlanDayList": days}]}
+        app, _ = make_app(self, {("GET", PROGRAM): program})
+
+        result = browse_programs(app, program_id=77)
+
+        self.assertNotIn("scheduleWarning", result)
+        (day,) = result["schedule"][0]["days"]
+        self.assertNotIn("emptyCourseList", day)
+        self.assertEqual([(c["courseId"], c["title"]) for c in day["courses"]], [(12, None), (None, "Warmup")])
+
     def test_empty_training_days_are_distinct_from_omitted_lists(self):
         days = [{"day": 1, "courseList": []}, {"day": 2}, {"day": 3, "courseList": []}]
         program = {"id": 77, "deviceType": 1001, "exclusivePlanWeekList": [{"exclusivePlanDayList": days}]}
