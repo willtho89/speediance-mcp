@@ -2,6 +2,10 @@
 
 ## 0.4.0
 
+- Added `update_workout_weights` with a preview, stale edit detection, explicit per-exercise
+  conversion to Customize, and read-back verification. Template edits now accept movement-wide
+  integer `completionMethod` and `countType` fields alongside per-set lists.
+
 - `browse_programs(courses_only=true)` pages through the configured device's official courses
   without requiring a search term. Program summaries include `deviceType`. Details flag empty
   course lists and warn when the schedule lacks course information.

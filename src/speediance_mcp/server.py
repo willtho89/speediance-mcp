@@ -67,6 +67,8 @@ EXERCISE MARKS — ★preferred and ⊘avoided movements:
 
 TEMPLATES — accounts hold a limited number of custom workouts. Prefer update_workout over creating new
 ones, and never delete a template to make room without asking. After create/update, check `verified`.
+Use update_workout_weights for weight-only edits. Preview first. Never switch presets without explicit
+permission. Check hardConstraints, legacyUnreviewed and avoidedExercises before saving.
 
 OFFICIAL COURSES — browse_programs(courses_only=true) lists the device's courses without a search term.
 Continue with offset=courseNextOffset until null. Check scheduleWarning before comparing programs.
@@ -106,7 +108,7 @@ TOOLS: tuple[Tool, ...] = (
     exercises.list_exercises, exercises.get_exercise, exercises.mark_exercise, exercises.list_accessories,
     exercises.get_exercise_history,
     workouts.list_my_workouts, workouts.get_workout, workouts.create_workout, workouts.update_workout,
-    workouts.delete_workout, workouts.get_planned_session,
+    workouts.update_workout_weights, workouts.delete_workout, workouts.get_planned_session,
     calendar.schedule_workout, calendar.unschedule_workout, calendar.browse_programs,
     memory_tools.get_preferences, memory_tools.set_preferences, memory_tools.remember_fact, memory_tools.forget_fact,
     memory_tools.list_facts, memory_tools.import_facts,

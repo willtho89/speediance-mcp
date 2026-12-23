@@ -28,7 +28,7 @@ STRUCTURED_TOOLS = {
 EXPECTED_TOOLS = {
     "check_connection", "get_calendar", "get_session_detail", "get_exercise_history", "get_athlete_snapshot",
     "get_strength_profile", "list_exercises", "mark_exercise", "list_my_workouts", "get_workout",
-    "create_workout", "update_workout", "delete_workout", "schedule_workout", "suggest_load",
+    "create_workout", "update_workout", "update_workout_weights", "delete_workout", "schedule_workout", "suggest_load",
     "get_preferences", "set_preferences", "remember_fact", "forget_fact", "list_facts", "import_facts",
     *STRUCTURED_TOOLS,
     "unschedule_workout", "get_training_stats", "compare_sessions", "browse_programs", "get_exercise",

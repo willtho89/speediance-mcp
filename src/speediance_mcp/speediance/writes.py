@@ -407,6 +407,17 @@ def stored_capacity(action: JsonObject) -> float:
     return sum(int(c) * float(w) for c, w in zip(_csv(action.get("setsAndReps")), _csv(action.get("weights"))))
 
 
+_COMPLETION_FIELDS = ("completionMethod", "countType")
+
+
+def _valid_set_field(key: str, value: object, count: int) -> bool:
+    # Detail can return completion fields as movement-wide library integers, not set lists.
+    if key in _COMPLETION_FIELDS and type(value) is int:
+        return value >= 0
+    parts = _csv(value)
+    return not parts or (len(parts) == count and all(v.isascii() and v.isdigit() for v in parts))
+
+
 def preserve_action(action: JsonObject, *, group_id: int, kind: str, unit: str) -> JsonObject:
     """Copy the writable prescription, never read-side metadata or synthesized set defaults."""
     counts = _csv(action.get("setsAndReps"))
@@ -417,8 +428,7 @@ def preserve_action(action: JsonObject, *, group_id: int, kind: str, unit: str) 
         raise ValueError(f"stored preset {preset!r} cannot be preserved safely")
     for key in ("breakTime", "breakTime2", "sportMode", "leftRight", "selectCompletionMethod", "completionMethod",
                 "countType", "level"):
-        fields = _csv(action.get(key))
-        if fields and (len(fields) != len(counts) or not all(x.isascii() and x.isdigit() for x in fields)):
+        if not _valid_set_field(key, action.get(key), len(counts)):
             raise ValueError(f"stored {key} is invalid or does not match the set count")
     if any(x not in ("0", "1", "2") for x in _csv(action.get("leftRight"))):
         raise ValueError("stored side is invalid")
@@ -431,7 +441,8 @@ def preserve_action(action: JsonObject, *, group_id: int, kind: str, unit: str) 
         for number, weight in enumerate(weights, 1):
             _kg_load(float(weight), number)  # a re-save would otherwise knowingly truncate it
     for key in ("counterweight", "counterweight2"):
-        if action.get(key) is not None and not isinstance(action[key], (str, int, float)):
+        counter = action.get(key)
+        if counter is not None and (isinstance(counter, bool) or not isinstance(counter, (str, int, float))):
             raise ValueError(f"stored {key} cannot be preserved safely")
     if _int(preset) in RM_PRESET_IDS and any(not part for part in _csv(action.get("counterweight2"))):
         raise ValueError("stored RM/counterweight2 is incomplete")
@@ -447,6 +458,49 @@ def preserve_action(action: JsonObject, *, group_id: int, kind: str, unit: str) 
     if output.get("groupId") in (None, "", 0, "0"):
         output["groupId"] = group_id
     return output
+
+
+def _has_timed_set(count_type: object) -> bool:
+    # A scalar library countType can be 2 for reps; string values describe individual sets.
+    return isinstance(count_type, str) and any(v.lstrip("0") == "2" for v in _csv(count_type))
+
+
+def change_weights(
+    spec: WorkoutMovement, weights: list[float | None], *, unit: str, switch_to_customize: bool,
+) -> bool:
+    """Edit a preserved action in display units. Return whether the prescription changed."""
+    action = spec["storedAction"]
+    if (spec["kind"] != "reps" or _has_timed_set(action.get("countType"))
+            or any(v != "1" for v in _csv(action.get("completionMethod")))
+            or any(v != "0" for v in _csv(action.get("level")))):
+        raise ValueError("only repetition exercises take direct weights")
+    loads = _csv(action["weights"])
+    if len(weights) != len(loads) or all(w is None for w in weights):
+        raise ValueError("provide one weight or null per set, including at least one weight")
+    preset = str(action.get("templatePresetId"))
+    if preset in {str(pid) for pid in RM_PRESET_IDS}:
+        if action.get("counterweight2") or action.get("counterweight"):
+            raise ValueError("cannot replace an RM or counterweight prescription")
+        if not switch_to_customize or None in weights:
+            raise ValueError("this preset may override weights. Switching to direct loads requires explicit "
+                             "switch_to_customize=true and a weight for every set")
+    elif preset != str(CUSTOMIZE_PRESET) or switch_to_customize:
+        raise ValueError("expected Customize (-1) for a direct edit or a supported preset for conversion")
+
+    changed = switch_to_customize
+    for i, value in enumerate(weights):
+        if value is not None:
+            load = _weight({"weight": value}, i + 1, unit=unit)
+            if not _same_load(float(loads[i]), load):
+                loads[i] = f"{load:.1f}"
+                changed = True
+    if changed:
+        if switch_to_customize:
+            action["templatePresetId"] = CUSTOMIZE_PRESET
+        action["weights"] = ",".join(loads)
+        counts = _csv(action["setsAndReps"])
+        action["capacity"] = float(sum(int(c) * Decimal(w) for c, w in zip(counts, loads, strict=True)))
+    return changed
 
 
 def matches_prescription(action: JsonObject, spec: WorkoutMovement, original: JsonObject) -> bool:
@@ -555,13 +609,20 @@ def sets_for_kind(kind: str, stored_sets: list[JsonObject], default_rest: int = 
     return out
 
 
-def verify(body: JsonObject, stored: JsonObject | None) -> list[str]:
+def verify(body: JsonObject, stored: JsonObject | None, *, preserve: bool = False) -> list[str]:
     """Compare what was sent with what Speediance stored. An empty list means verified."""
     sent = body["actionLibraryList"]
     got = sorted((stored or {}).get("actionLibraryList") or [], key=lambda a: a.get("sort") or 0)
     if len(sent) != len(got):
         return [f"sent {len(sent)} exercises, Speediance stored {len(got)}"]
     problems = []
+    if preserve and stored is not None:
+        if stored.get("name", body["name"]) != body["name"]:
+            problems.append("template name changed")
+        if str(stored.get("bgColor", 0)) != str(body["bgColor"]):
+            problems.append("template background color changed")
+        if any(type(a.get("sort")) is not int for a in got) or len({a["sort"] for a in got}) != len(got):
+            problems.append("ambiguous stored exercise order")
     for number, (s, g) in enumerate(zip(sent, got), 1):
         label = g.get("title") or f"exercise {number}"
         rm_profile = _stored_rm(s)
@@ -575,14 +636,23 @@ def verify(body: JsonObject, stored: JsonObject | None) -> list[str]:
                   ("counterweight", "counterweight", None),
                   ("counterweight2", "RM" if rm_profile is not None else "counterweight2", None))
         count = len(_csv(s["setsAndReps"]))
+        stored_count = len(_csv(g.get("setsAndReps")))
         for key, desc, default in fields:
+            if preserve and key in _COMPLETION_FIELDS and not _valid_set_field(key, g.get(key), stored_count):
+                problems.append(f"{label}: stored {key} {g.get(key)!r} is invalid for {stored_count} sets")
+                continue
             sent_parts, got_parts = _csv(s.get(key)), _csv(g.get(key))
+            if (preserve and key == "countType" and sent_parts
+                    and _has_timed_set(s.get(key)) != _has_timed_set(g.get(key))):
+                problems.append(f"{label}: countType changed timed-set meaning "
+                                f"(sent {s.get(key)!r}, stored {g.get(key)!r})")
+                continue
             other_rest = {"breakTime": "breakTime2", "breakTime2": "breakTime"}.get(key)
             if other_rest and not got_parts and sent_parts == _csv(s.get(other_rest)):
                 got_parts = _csv(g.get(other_rest))  # older detail omits the duplicate rest field
-            if key in ("completionMethod", "countType") and _csv(s.get("level")) not in ([], ["0"] * count):
+            if key in _COMPLETION_FIELDS and _csv(s.get("level")) not in ([], ["0"] * count):
                 default = "2"  # legacy Vita details omit these when using the ordinary timed mode
-            if default is not None:
+            if default is not None and not (preserve and sent_parts):
                 sent_parts = sent_parts or [default] * count
                 got_parts = got_parts or [default] * count
             if sent_parts != got_parts:
@@ -590,7 +660,7 @@ def verify(body: JsonObject, stored: JsonObject | None) -> list[str]:
         sent_w = [_float(x) for x in _csv(s.get("weights"))]
         got_w = [_float(x) for x in _csv(g.get("weights"))]
         timed = _csv(s.get("countType")) == ["2"] * count or _csv(s.get("completionMethod")) == ["2"] * count
-        if rm_profile is None and (got_w or sent_w and (not timed or any(sent_w))):
+        if preserve or (rm_profile is None and (got_w or sent_w and (not timed or any(sent_w)))):
             if len(sent_w) != len(got_w) or any(not _same_load(a, b) for a, b in zip(sent_w, got_w)):
                 problems.append(f"{label}: weights sent {s.get('weights')} but stored {g.get('weights')}")
         if str(s.get("templatePresetId")) != str(g.get("templatePresetId")):
