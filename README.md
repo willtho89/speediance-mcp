@@ -405,7 +405,7 @@ switching it over. Hosted claude.ai cannot connect to a private-only URL.
 All weights are in your account's display unit (kg or lb) — nothing is converted.
 
 ⊘ avoided marks (with an optional reason) are shared with the companion web app when both use the same
-data dir; `create_workout` and `update_workout` flag any avoided exercise they were asked to include.
+data dir. `create_workout`, `update_workout` and `update_workout_weights` flag avoided exercises.
 
 | Tool | What it does |
 |---|---|
@@ -437,6 +437,7 @@ data dir; `create_workout` and `update_workout` flag any avoided exercise they w
 | `get_workout` | One workout's full prescription |
 | `create_workout` | Create a workout (verified by reading it back) |
 | `update_workout` | Edit a workout in place |
+| `update_workout_weights` | Preview and apply set weights while keeping the stored exercises and their settings |
 | `delete_workout` | Delete a workout |
 | `schedule_workout` | Book a template by `code` or an official course by `course_code` |
 | `unschedule_workout` | Remove a template or official course booking |
@@ -470,6 +471,37 @@ of directly prescribed loads. Time and level sets do not take RM. Direct kg load
 below 10 kg and whole kg through 100 kg. An update preserves untouched prescriptions, including
 variant and completion method. If verification fails, inspect the stored result before trying again;
 the server does not automatically retry a write with different loads.
+
+**Changing set weights**
+
+Call `get_workout` first. Use the template code, its `displayUnit`, and the 1-based position and
+`actionLibraryId` of each exercise you want to edit. For example, this previews changes to sets
+one and three of the second exercise. The middle set keeps its current weight.
+
+```json
+{
+  "template_id": "your-template-code",
+  "unit": "kg",
+  "changes": [{"exercise": 2, "actionLibraryId": 3210, "weights": [9.5, null, 12]}]
+}
+```
+
+`update_workout_weights` defaults to a preview. Review the before and after values, including the
+presets. To apply, repeat the call with `dry_run: false` and the returned `preview_token`. Changes
+to the prescription or proposed result invalidate the preview. An unchanged request skips the save.
+
+Use direct loads on Customize (-1) exercises. A positive preset can override stored weights on
+the machine. Only with permission to change that exercise to Customize, add
+`"switch_to_customize": true` to its entry and supply a weight for every set. This conversion
+refuses RM and counterweight prescriptions. Omit exercises that should keep their preset.
+Timed and Vita exercises cannot be weight targets.
+
+Speediance still receives the full template in one save. The tool preserves the stored set
+settings and recalculates volume. It checks the prescription again before saving and reads it
+back afterwards. Concurrent edits during the save remain possible. If `verified` is false,
+inspect the app before retrying. No calendar operation is performed. A template edit affects
+the reusable template, and propagation to existing bookings is unconfirmed.
+For a restricted server, include `update_workout_weights` in the tool allowlist.
 
 **Choosing a custom workout**
 
@@ -574,8 +606,8 @@ reply names the difference so an upgrade isn't lost. Facts saved before this cha
 reads list them as `legacyUnreviewed` (and count them in `legacyToReview`) until each one is re-saved with
 `supersedes` (via `remember_fact` or `import_facts`; a long one can be split into several pieces in one import)
 or forgotten. Until then they may still bind, and Claude treats injury ones as hard constraints.
-`create_workout` and `update_workout` replies repeat your `hardConstraints` and `legacyUnreviewed` facts so
-Claude re-checks the workout against them.
+Replies from `create_workout`, `update_workout` and `update_workout_weights` repeat your `hardConstraints`
+and `legacyUnreviewed` facts so Claude re-checks the workout against them.
 
 **Rowing:** every rowing session gets distance, pace per 500m, speed, average power and calories per minute.
 Guided cardio sessions (like "Aerobic Rowing") also get per-interval rows. Rowing done as a course or custom

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-from typing import Annotated
+import hashlib
+import json
+from typing import Annotated, Literal
 
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..library import accessory_names, exercise_group_id, summarize_exercise, variant_id
 from ..models import JsonObject, LibraryExercise
@@ -11,8 +13,10 @@ from ..speediance.api import PLAN_CALENDAR_TYPES, InvalidCoursePlan, PlanNotFoun
 from ..speediance.client import AuthExpired, Rejected, SpeedianceError
 from ..speediance.course import course_actions, group_id, read_course
 from ..speediance.writes import (
+    ACTION_WRITE_FIELDS,
     WorkoutMovement,
     build_template,
+    change_weights,
     matches_prescription,
     mode_name,
     preserve_action,
@@ -57,7 +61,7 @@ def _by_variant(app: App) -> dict[int, JsonObject]:
 
 def list_my_workouts(app: App) -> JsonObject:
     """The user's saved custom workout templates. Use a template's `code` with get_workout,
-    update_workout, delete_workout or schedule_workout."""
+    update_workout, update_workout_weights, delete_workout or schedule_workout."""
     rows = app.api.templates()
     return {"workouts": [{"id": r.get("id"), "code": r.get("code"), "name": r.get("name"),
                           "exercises": r.get("actionNum"), "durationMinute": r.get("durationMinute")} for r in rows],
@@ -316,7 +320,7 @@ def _receipt_matches(receipt: object, row: TemplateRow, device_type: int, *, pre
             and ("code" not in receipt or receipt["code"] == code))
 
 
-def _verified(app: App, body: JsonObject, row: TemplateRow) -> JsonObject:
+def _verified(app: App, body: JsonObject, row: TemplateRow, *, preserve: bool = False) -> JsonObject:
     try:
         stored = app.api.template(row["code"])
         mismatches = _detail_identity_problems(stored, row, app.api.device_type)
@@ -326,7 +330,7 @@ def _verified(app: App, body: JsonObject, row: TemplateRow) -> JsonObject:
     identities_match = not mismatches
     if identities_match:
         try:
-            mismatches.extend(verify(body, stored))
+            mismatches.extend(verify(body, stored, preserve=preserve))
         except (AttributeError, TypeError, ValueError):
             mismatches.append("Speediance returned a malformed template prescription after saving.")
     out = {**_template_result(body, row), "verified": not mismatches}
@@ -401,20 +405,10 @@ def create_workout(app: App, name: str, exercises: list[JsonObject]) -> JsonObje
 def _check_preserved_exercise_count(row: TemplateRow, count: int) -> None:
     reported = row["actionNum"]
     if reported is not None and str(reported) != str(count):
-        raise ToolError("The template detail and list disagree on the number of exercises. Fetch it again before renaming.")
+        raise ToolError("The template detail and list disagree on the number of exercises. Fetch it again before editing.")
 
 
-@pin_template_scope
-def update_workout(
-    app: App, template_id: TemplateHandle, name: str | None = None, exercises: list[JsonObject] | None = None,
-) -> JsonObject:
-    """Edit a template in place (an edit never uses a new slot). `template_id` is its `code` (preferred)
-    or numeric id. Omitted fields keep their current value; `exercises`, when given, replaces the whole
-    list (same format as create_workout) — start from get_workout and keep the exact variant and
-    completion setting. Unchanged movements retain their stored prescription; changing one can
-    discard its prior counterweights (reported in counterweightDropped). Verified by read-back.
-    The reply carries the user's hardConstraints and legacyUnreviewed facts when there are any.
-    Re-check these against the workout before telling the user it's done."""
+def _read_for_update(app: App, template_id: TemplateHandle) -> tuple[TemplateRow, JsonObject, list[JsonObject]]:
     row = select_template(app, template_id)
     try:
         detail = app.api.template(row["code"])
@@ -429,34 +423,27 @@ def update_workout(
         unused = stored_actions(detail)
     except ValueError as exc:
         raise ToolError(f"Can't safely update template {template_id!r}: {exc}.") from None
-    if exercises is None:
-        _check_preserved_exercise_count(row, len(unused))
-    specs = _specs_from_stored(app, unused) if exercises is None else _resolve_specs(app, exercises, unused)
-    avoided = _avoided_flags(app, specs)
-    if name is None:
-        # Preserve the stored string verbatim, even when it exceeds MAX_NAME.
-        new_name = row["name"]
-        if new_name is None or not new_name.strip():
-            raise ToolError(f"The template has no usable name to preserve. {REFRESH_TEMPLATES}")
-    else:
-        new_name = _clean_name(name)
-    body = build_template(new_name, specs, unit=app.api.unit, device_type=app.api.device_type, template_id=row["id"])
-    if detail.get("bgColor") is not None:
-        body["bgColor"] = _as_int(detail["bgColor"], "bgColor", 0)
-    if (exercises is None or not unused and all("storedAction" in s for s in specs)) and detail.get("totalCapacity") is not None:
-        total = stored_number(detail["totalCapacity"])
-        if total is None:
-            raise ToolError("Can't safely update: stored totalCapacity is invalid.")
-        body["totalCapacity"] = total
+    return row, detail, unused
 
+
+def _save_update(
+    app: App, template_id: TemplateHandle, row: TemplateRow, body: JsonObject, *,
+    keep_name: bool, preserved_count: int | None, snapshot: JsonObject | None = None,
+) -> JsonObject:
+    new_name = body["name"]
     latest = template_rows(app)
     latest_row = select_template(app, template_id, rows=latest)
     if template_pair(latest_row) != template_pair(row):
         raise ToolError(f"The template changed while it was being read. {REFRESH_TEMPLATES}")
-    if name is None and latest_row["name"] != new_name:
+    if keep_name and latest_row["name"] != new_name:
         raise ToolError(f"The template name changed or is no longer usable. {REFRESH_TEMPLATES}")
-    if exercises is None:
-        _check_preserved_exercise_count(latest_row, len(unused))
+    if preserved_count is not None:
+        _check_preserved_exercise_count(latest_row, preserved_count)
+    if snapshot is not None:
+        fresh = app.api.template(row["code"])
+        if (fresh is None or _detail_identity_problems(fresh, row, app.api.device_type)
+                or _weight_snapshot(fresh) != snapshot):
+            raise ToolError("The template changed before saving. Preview the weights again.")
     before_codes = {r["code"] for r in latest}
     try:
         receipt = app.api.save_template(body)
@@ -488,19 +475,147 @@ def update_workout(
     if matching is not None and not _receipt_matches(receipt, matching, app.api.device_type, previous_id=body["id"]):
         problems.append("The save receipt does not match the updated workout template.")
         matching = None
-    result = _verified(app, body, matching) if matching is not None else {**_template_result(body, row), "name": None}
-    out = {**result, **avoided, **_fact_guard(app)}
-    if exercises is not None:
-        dropped = [a.get("title") or str(a.get("actionLibraryId")) for a in unused
-                   if a.get("counterweight") or a.get("counterweight2")]
-        if dropped:
-            out["counterweightDropped"] = dropped
+    out: JsonObject = (_verified(app, body, matching, preserve=snapshot is not None) if matching is not None
+                       else {**_template_result(body, row), "name": None})
     if problems:
         out["verified"] = False
         out["mismatches"] = problems + out.get("mismatches", [])
         out["warning"] = ("The update didn't apply as expected — check list_my_workouts and the "
                           "Speediance app before retrying or training.")
     return out
+
+
+@pin_template_scope
+def update_workout(
+    app: App, template_id: TemplateHandle, name: str | None = None, exercises: list[JsonObject] | None = None,
+) -> JsonObject:
+    """Edit a template in place (an edit never uses a new slot). `template_id` is its `code` (preferred)
+    or numeric id. Omitted fields keep their current value; `exercises`, when given, replaces the whole
+    list (same format as create_workout) — start from get_workout and keep the exact variant and
+    completion setting. Unchanged movements retain their stored prescription; changing one can
+    discard its prior counterweights (reported in counterweightDropped). Verified by read-back.
+    For weight changes alone use update_workout_weights.
+    The reply carries the user's hardConstraints and legacyUnreviewed facts when there are any.
+    Re-check these against the workout before telling the user it's done."""
+    row, detail, unused = _read_for_update(app, template_id)
+    if exercises is None:
+        _check_preserved_exercise_count(row, len(unused))
+    specs = _specs_from_stored(app, unused) if exercises is None else _resolve_specs(app, exercises, unused)
+    avoided = _avoided_flags(app, specs)
+    if name is None:
+        # Preserve the stored string verbatim, even when it exceeds MAX_NAME.
+        new_name = row["name"]
+        if new_name is None or not new_name.strip():
+            raise ToolError(f"The template has no usable name to preserve. {REFRESH_TEMPLATES}")
+    else:
+        new_name = _clean_name(name)
+    body = build_template(new_name, specs, unit=app.api.unit, device_type=app.api.device_type, template_id=row["id"])
+    if detail.get("bgColor") is not None:
+        body["bgColor"] = _as_int(detail["bgColor"], "bgColor", 0)
+    if (exercises is None or not unused and all("storedAction" in s for s in specs)) and detail.get("totalCapacity") is not None:
+        total = stored_number(detail["totalCapacity"])
+        if total is None:
+            raise ToolError("Can't safely update: stored totalCapacity is invalid.")
+        body["totalCapacity"] = total
+
+    result = _save_update(app, template_id, row, body, keep_name=name is None,
+                          preserved_count=len(unused) if exercises is None else None)
+    out = {**result, **avoided, **_fact_guard(app)}
+    if exercises is not None:
+        dropped = [a.get("title") or str(a.get("actionLibraryId")) for a in unused
+                   if a.get("counterweight") or a.get("counterweight2")]
+        if dropped:
+            out["counterweightDropped"] = dropped
+    return out
+
+
+class WeightChange(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
+    exercise: int = Field(gt=0, description="1-based position in get_workout")
+    actionLibraryId: int = Field(gt=0, description="Exact variant from that position")
+    weights: list[float | None] = Field(min_length=1, description="One load per set, null keeps that set")
+    switch_to_customize: bool = False
+
+
+def _weight_snapshot(detail: JsonObject) -> JsonObject:
+    """Compare the prescription, not volatile catalog metadata such as media URLs."""
+    fields = ("id", "code", "name", "deviceType", "bgColor", "totalCapacity", "actionNum", "updateTime", "version")
+    snapshot = {k: detail.get(k) for k in fields}
+    snapshot["actions"] = [{k: a[k] for k in ("sort", *ACTION_WRITE_FIELDS) if k in a}
+                           for a in stored_actions(detail)]
+    return snapshot
+
+
+@pin_template_scope
+def update_workout_weights(
+    app: App, template_id: TemplateHandle, unit: Literal["kg", "lb"], changes: list[WeightChange],
+    dry_run: Annotated[bool, Field(strict=True)] = True, preview_token: str | None = None,
+) -> JsonObject:
+    """Preview or apply direct set weights to a saved template. Never books or cancels a session.
+    Use get_workout's displayUnit and 1-based exercise order. Example changes:
+    [{"exercise": 2, "actionLibraryId": 3210, "weights": [20, null, 22]}]. Omit untouched movements.
+    Positive presets may override loads. Only with explicit permission, set switch_to_customize=true
+    for each movement to convert and supply ALL its weights. RM targets cannot be converted.
+    Inspect changes and constraints before applying. To save, repeat with dry_run=false and the returned
+    preview_token. Speediance saves the full template. Check verified after saving. On failure check
+    the app before retrying. Do not fall back to replacing exercises via update_workout."""
+    if not changes or unit != app.api.unit:
+        raise ToolError("Supply weight changes and the account's displayUnit from get_workout.")
+    row, detail, actions = _read_for_update(app, template_id)
+    _check_preserved_exercise_count(row, len(actions))
+    if detail.get("actionNum") is not None and str(detail["actionNum"]) != str(len(actions)):
+        raise ToolError("Inconsistent exercise count in template detail.")
+    name = row["name"]
+    if not name or not name.strip() or detail.get("name", name) != name:
+        raise ToolError("Cannot preserve a missing or conflicting template name.")
+    if any(type(a.get("sort")) is not int for a in actions) or len({a["sort"] for a in actions}) != len(actions):
+        raise ToolError("Missing or ambiguous exercise order. Check the template in Speediance.")
+    try:
+        specs = _specs_from_stored(app, actions)
+    except ToolError as exc:
+        # A full replacement would defeat the preservation guarantee of this tool.
+        raise ToolError("Cannot preserve the full prescription. Check the template in Speediance.") from exc
+    seen: set[int] = set()
+    edits = []
+    for change in changes:
+        pos = change.exercise
+        if pos in seen or not 1 <= pos <= len(specs):
+            raise ToolError(f"Duplicate or out-of-range exercise position {pos}.")
+        seen.add(pos)
+        spec = specs[pos - 1]
+        action = spec["storedAction"]
+        if positive_id(action.get("actionLibraryId")) != change.actionLibraryId:
+            raise ToolError(f"Exercise {pos} has a different actionLibraryId. Refresh get_workout.")
+        before = action.copy()
+        try:
+            changed = change_weights(spec, change.weights, unit=unit, switch_to_customize=change.switch_to_customize)
+        except ValueError as exc:
+            raise ToolError(f"Exercise {pos} ({spec['name']}): {exc}.") from None
+        if changed:
+            edits.append({"exercise": pos, "actionLibraryId": change.actionLibraryId, "name": spec["name"],
+                          "before": [float(x) for x in str(before["weights"]).split(",")],
+                          "after": [float(x) for x in str(action["weights"]).split(",")],
+                          "presetBefore": before["templatePresetId"], "presetAfter": action["templatePresetId"]})
+
+    body = build_template(name, specs, unit=unit, device_type=app.api.device_type, template_id=row["id"])
+    if detail.get("bgColor") is not None:
+        body["bgColor"] = _as_int(detail["bgColor"], "bgColor", 0)
+    snapshot = _weight_snapshot(detail)
+    creds = app.api.client.creds
+    if creds is None:
+        raise ToolError(app.login_hint)
+    payload = json.dumps([creds.region, creds.user_id, row["code"], unit, snapshot, body],
+                         sort_keys=True, allow_nan=False)
+    token = hashlib.sha256(payload.encode()).hexdigest()
+    info = {"displayUnit": unit, "changes": edits, "dry_run": dry_run, **_avoided_flags(app, specs), **_fact_guard(app)}
+    if dry_run:
+        return {**_template_result(body, row), **info, "saved": False, "preview_token": token}
+    if dry_run is not False or preview_token != token:
+        raise ToolError("Missing or stale preview_token. Preview the current template and requested weights again.")
+    if not edits:
+        return {**_template_result(body, row), **info, "saved": False, "verified": True}
+    result = _save_update(app, template_id, row, body, keep_name=True, preserved_count=len(actions), snapshot=snapshot)
+    return {**result, **info, "saved": True if result["verified"] else None}
 
 
 @pin_template_scope
