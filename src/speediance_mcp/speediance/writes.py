@@ -407,6 +407,17 @@ def stored_capacity(action: JsonObject) -> float:
     return sum(int(c) * float(w) for c, w in zip(_csv(action.get("setsAndReps")), _csv(action.get("weights"))))
 
 
+_COMPLETION_FIELDS = ("completionMethod", "countType")
+
+
+def _valid_set_field(key: str, value: object, count: int) -> bool:
+    # Detail can return completion fields as movement-wide library integers, not set lists.
+    if key in _COMPLETION_FIELDS and type(value) is int:
+        return value >= 0
+    parts = _csv(value)
+    return not parts or (len(parts) == count and all(v.isascii() and v.isdigit() for v in parts))
+
+
 def preserve_action(action: JsonObject, *, group_id: int, kind: str, unit: str) -> JsonObject:
     """Copy the writable prescription, never read-side metadata or synthesized set defaults."""
     counts = _csv(action.get("setsAndReps"))
@@ -417,12 +428,7 @@ def preserve_action(action: JsonObject, *, group_id: int, kind: str, unit: str) 
         raise ValueError(f"stored preset {preset!r} cannot be preserved safely")
     for key in ("breakTime", "breakTime2", "sportMode", "leftRight", "selectCompletionMethod", "completionMethod",
                 "countType", "level"):
-        # Live template detail also reports these library attributes as single integers
-        # for the entire movement. A countType of 2 occurs even on rep-based lifts.
-        if key in ("completionMethod", "countType") and type(action.get(key)) is int and action[key] >= 0:
-            continue
-        fields = _csv(action.get(key))
-        if fields and (len(fields) != len(counts) or not all(x.isascii() and x.isdigit() for x in fields)):
+        if not _valid_set_field(key, action.get(key), len(counts)):
             raise ValueError(f"stored {key} is invalid or does not match the set count")
     if any(x not in ("0", "1", "2") for x in _csv(action.get("leftRight"))):
         raise ValueError("stored side is invalid")
@@ -435,7 +441,8 @@ def preserve_action(action: JsonObject, *, group_id: int, kind: str, unit: str) 
         for number, weight in enumerate(weights, 1):
             _kg_load(float(weight), number)  # a re-save would otherwise knowingly truncate it
     for key in ("counterweight", "counterweight2"):
-        if action.get(key) is not None and not isinstance(action[key], (str, int, float)):
+        counter = action.get(key)
+        if counter is not None and (isinstance(counter, bool) or not isinstance(counter, (str, int, float))):
             raise ValueError(f"stored {key} cannot be preserved safely")
     if _int(preset) in RM_PRESET_IDS and any(not part for part in _csv(action.get("counterweight2"))):
         raise ValueError("stored RM/counterweight2 is incomplete")
@@ -458,7 +465,10 @@ def change_weights(
 ) -> bool:
     """Edit a preserved action in display units. Return whether the prescription changed."""
     action = spec["storedAction"]
-    if (spec["kind"] != "reps" or any(v != "1" for v in _csv(action.get("completionMethod")))
+    # A scalar library countType can be 2 for reps; a per-set time target cannot.
+    count_type = action.get("countType")
+    has_timed_set = isinstance(count_type, str) and any(v.lstrip("0") == "2" for v in _csv(count_type))
+    if (spec["kind"] != "reps" or has_timed_set or any(v != "1" for v in _csv(action.get("completionMethod")))
             or any(v != "0" for v in _csv(action.get("level")))):
         raise ValueError("only repetition exercises take direct weights")
     loads = _csv(action["weights"])
@@ -623,12 +633,16 @@ def verify(body: JsonObject, stored: JsonObject | None, *, preserve: bool = Fals
                   ("counterweight", "counterweight", None),
                   ("counterweight2", "RM" if rm_profile is not None else "counterweight2", None))
         count = len(_csv(s["setsAndReps"]))
+        stored_count = len(_csv(g.get("setsAndReps")))
         for key, desc, default in fields:
+            if preserve and key in _COMPLETION_FIELDS and not _valid_set_field(key, g.get(key), stored_count):
+                problems.append(f"{label}: stored {key} {g.get(key)!r} is invalid for {stored_count} sets")
+                continue
             sent_parts, got_parts = _csv(s.get(key)), _csv(g.get(key))
             other_rest = {"breakTime": "breakTime2", "breakTime2": "breakTime"}.get(key)
             if other_rest and not got_parts and sent_parts == _csv(s.get(other_rest)):
                 got_parts = _csv(g.get(other_rest))  # older detail omits the duplicate rest field
-            if key in ("completionMethod", "countType") and _csv(s.get("level")) not in ([], ["0"] * count):
+            if key in _COMPLETION_FIELDS and _csv(s.get("level")) not in ([], ["0"] * count):
                 default = "2"  # legacy Vita details omit these when using the ordinary timed mode
             if default is not None and not (preserve and sent_parts):
                 sent_parts = sent_parts or [default] * count

@@ -130,6 +130,41 @@ class TestWorkoutWeights(unittest.TestCase):
                 self.call([change])
         self.assertEqual(self.store.posts, [])
 
+    def test_timed_count_type_without_completion_method_never_writes(self):
+        self.action.pop("completionMethod", None)
+        self.action.update(countType="2,2", setsAndReps="30,45")
+        with self.assertRaisesRegex(ToolError, "only repetition exercises"):
+            self.apply()
+        self.assertEqual(self.fake.calls("POST", fx.SAVE_TEMPLATE_PATH), [])
+
+    def test_mixed_count_type_conflicting_with_reps_never_writes(self):
+        self.action.update(completionMethod=1, countType="1,2", setsAndReps="12,45")
+        with self.assertRaisesRegex(ToolError, "only repetition exercises"):
+            self.apply()
+        self.assertEqual(self.fake.calls("POST", fx.SAVE_TEMPLATE_PATH), [])
+
+    def test_boolean_counterweights_block_preset_conversion(self):
+        convert = {**CHANGE, "weights": [15, 20], "switch_to_customize": True}
+        self.action["templatePresetId"] = 1
+        for key in ("counterweight", "counterweight2"):
+            with self.subTest(key=key):
+                self.action[key] = False
+                with self.assertRaisesRegex(ToolError, "Cannot preserve"):
+                    self.call([convert])
+            self.action.pop(key)
+        self.assertEqual(self.fake.calls("POST", fx.SAVE_TEMPLATE_PATH), [])
+
+    def test_boolean_counterweights_on_untouched_exercise_block_save(self):
+        self.store.rows[0]["actionNum"] = 2
+        for key in ("counterweight", "counterweight2"):
+            for value in (False, True):
+                with self.subTest(key=key, value=value):
+                    untouched = {**self.action, "sort": 2, key: value}
+                    self.detail["actionLibraryList"][1:] = [untouched]
+                    with self.assertRaisesRegex(ToolError, "Cannot preserve"):
+                        self.call()
+                    self.assertEqual(self.fake.calls("POST", fx.SAVE_TEMPLATE_PATH), [])
+
     def test_stale_preview_and_mid_write_race(self):
         token = self.call()["preview_token"]
         with self.assertRaisesRegex(ToolError, "preview_token"):
@@ -160,6 +195,70 @@ class TestWorkoutWeights(unittest.TestCase):
         with self.assertRaisesRegex(ToolError, "Cannot preserve"):
             self.call()
         self.assertEqual(self.store.posts, [])
+
+    def assert_readback_mismatch(self, mutate, reason):
+        def save(req):
+            receipt = self.store.save(req)
+            mutate(self.store.rows[0], self.store.details[CODE])
+            return receipt
+
+        self.fake.routes["POST", fx.SAVE_TEMPLATE_PATH] = save
+        result = self.apply()
+        self.assertIs(result["verified"], False)
+        self.assertIsNone(result["saved"])
+        self.assertRegex(" ".join(result["mismatches"]), reason)
+        self.assertEqual(len(self.fake.calls("POST", fx.SAVE_TEMPLATE_PATH)), 1)
+
+    def test_readback_rejects_conflicting_list_action_num(self):
+        self.assert_readback_mismatch(lambda row, detail: row.update(actionNum=2), r"list actionNum.*2.*1")
+
+    def test_readback_rejects_conflicting_detail_action_num(self):
+        self.assert_readback_mismatch(lambda row, detail: detail.update(actionNum=2), r"detail actionNum.*2.*1")
+
+    def test_readback_rejects_short_completion_method_csv(self):
+        self.action["completionMethod"] = 1
+        self.assert_readback_mismatch(
+            lambda row, detail: detail["actionLibraryList"][0].update(completionMethod="1"),
+            r"completionMethod.*'1'.*2 sets",
+        )
+
+    def test_readback_rejects_short_count_type_csv(self):
+        self.action.update(completionMethod=1, countType=2)
+        self.assert_readback_mismatch(
+            lambda row, detail: detail["actionLibraryList"][0].update(countType="2"),
+            r"countType.*'2'.*2 sets",
+        )
+
+    def test_readback_accepts_missing_counts_and_library_integers(self):
+        self.store.rows[0].pop("actionNum")
+        self.action.update(completionMethod=1, countType=2)
+        result = self.apply()
+        self.assertIs(result["saved"], True)
+        self.assertIs(result["verified"], True)
+        sent, = self.store.posts[0]["actionLibraryList"]
+        self.assertEqual((sent["completionMethod"], sent["countType"]), (1, 2))
+        self.assertNotIn("actionNum", self.store.details[CODE])
+
+    def test_readback_accepts_matching_counts_and_full_csv(self):
+        self.action.update(completionMethod="1,1", countType="1,1")
+        timed = dict(self.action, sort=2, actionLibraryId=9000, completionMethod="2,2", countType="2,2",
+                     setsAndReps="30,45", weights="0,0", capacity=0)
+        self.detail["actionLibraryList"].append(timed)
+        self.store.rows[0]["actionNum"] = "2"
+
+        def save(req):
+            receipt = self.store.save(req)
+            self.store.details[CODE]["actionNum"] = 2
+            return receipt
+
+        self.fake.routes["POST", fx.SAVE_TEMPLATE_PATH] = save
+        result = self.apply()
+        self.assertIs(result["saved"], True)
+        self.assertIs(result["verified"], True)
+        reps, time = self.store.posts[0]["actionLibraryList"]
+        fields = ("setsAndReps", "completionMethod", "countType")
+        self.assertEqual([reps[field] for field in fields], ["12,10", "1,1", "1,1"])
+        self.assertEqual([time[field] for field in fields], ["30,45", "2,2", "2,2"])
 
     def test_readback_detects_unrequested_changes_without_retry(self):
         def corrupt(req):

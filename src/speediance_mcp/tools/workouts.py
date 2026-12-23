@@ -329,6 +329,12 @@ def _verified(app: App, body: JsonObject, row: TemplateRow, *, preserve: bool = 
         mismatches = ["Could not read the template detail after saving."]
     identities_match = not mismatches
     if identities_match:
+        actions = stored.get("actionLibraryList") if stored is not None else None
+        if preserve and stored is not None and isinstance(actions, list):
+            count = len(actions)
+            for source, reported in (("list", row["actionNum"]), ("detail", stored.get("actionNum"))):
+                if reported is not None and str(reported) != str(count):
+                    mismatches.append(f"Template {source} actionNum is {reported!r}, but read-back has {count} exercises.")
         try:
             mismatches.extend(verify(body, stored, preserve=preserve))
         except (AttributeError, TypeError, ValueError):
