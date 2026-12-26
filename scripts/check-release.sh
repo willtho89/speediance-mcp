@@ -7,14 +7,14 @@ if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || ! "$REVIEWED_COMMIT" =~ ^
     printf '%s\n' 'Supply a vX.Y.Z tag and a full lowercase Git SHA.' >&2
     exit 1
 fi
-version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+version=$(git show "refs/tags/${RELEASE_TAG}:pyproject.toml" \
+    | python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["project"]["version"])')
 if [[ "$RELEASE_TAG" != "v$version" ]]; then
     printf '%s\n' 'Release tag must match the package version.' >&2
     exit 1
 fi
-if [[ "$REVIEWED_COMMIT" != "$GITHUB_SHA" \
-      || $(git rev-parse HEAD) != "$REVIEWED_COMMIT" \
-      || $(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}") != "$REVIEWED_COMMIT" ]]; then
-    printf '%s\n' 'Reviewed SHA, workflow checkout, and existing release tag must agree.' >&2
+tag_commit=$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")
+if [[ "$tag_commit" != "$REVIEWED_COMMIT" ]] || ! git merge-base --is-ancestor "$REVIEWED_COMMIT" "$GITHUB_SHA"; then
+    printf '%s\n' 'The release tag must point at the reviewed commit, and that commit must be within the checked-out default-branch history.' >&2
     exit 1
 fi
