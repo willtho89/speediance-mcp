@@ -31,9 +31,8 @@ GitHub Release with exactly the wheel and sdist. Re-download and check both asse
 installability. Manually dispatch **Publish GHCR image** on the default branch with that already
 published tag and its full SHA. There is no tag-triggered publish. The gate checks the
 checkout and version, reruns CI at that commit, and builds and smokes the exact local image before
-pushing it. Only the publisher job can write packages. It pushes a version tag, not `latest`.
-Treat published version tags as immutable; if that tag already exists in GHCR, stop rather than
-reusing it.
+pushing it. Only the publisher job can write packages. It pushes the immutable version tag and moves the mutable `latest` tag to the same image; latest never carries a pre-release or a commit hash.
+Treat published version tags as immutable; if that tag already exists in GHCR, do not rebuild it but point `latest` at the published image instead.
 
 The publisher retains the exact smoked image, its compressed-archive SHA-256 and its local image
 ID as a separate Actions artifact for 30 days. To check a downloaded artifact, run

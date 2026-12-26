@@ -64,7 +64,29 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13.18'
+      - name: Authenticate to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Check whether the release image is already published
+        id: published
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:${RELEASE_TAG}"
+          if docker manifest inspect "$image" > "$RUNNER_TEMP/existing-image.json" 2> "$RUNNER_TEMP/registry-error"; then
+            echo 'exists=true' >> "$GITHUB_OUTPUT"
+          elif grep -qiE 'no such manifest|manifest unknown' "$RUNNER_TEMP/registry-error"; then
+            echo 'exists=false' >> "$GITHUB_OUTPUT"
+          else
+            cat "$RUNNER_TEMP/registry-error" >&2
+            exit 1
+          fi
       - name: Build and smoke the exact image to publish
+        if: steps.published.outputs.exists != 'true'
         shell: bash
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
@@ -80,6 +102,7 @@ jobs:
           (cd "$RUNNER_TEMP" && sha256sum speediance-image.tar.gz > speediance-image.sha256)
           docker image inspect "$image" --format '{{.Id}}' > "$RUNNER_TEMP/speediance-image.id"
       - name: Retain the same smoked image for offline verification
+        if: steps.published.outputs.exists != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: speediance-mcp-${{ inputs.release_tag }}-linux-amd64
@@ -90,25 +113,30 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 30
-      - name: Authenticate to GHCR
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish only the validated version tag
+      - name: Publish the validated version tag and latest
         shell: bash
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
+          GHCR_TOKEN: ${{ github.token }}
         run: |
-          image="ghcr.io/${GITHUB_REPOSITORY,,}:${RELEASE_TAG}"
-          if docker manifest inspect "$image" > "$RUNNER_TEMP/existing-image.json" 2> "$RUNNER_TEMP/registry-error"; then
-            echo 'The release image already exists. Refusing to overwrite it.' >&2
-            exit 1
+          repo_image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          image="${repo_image}:${RELEASE_TAG}"
+          if [ "${{ steps.published.outputs.exists }}" = "true" ]; then
+            echo 'The release image already exists; keeping it and pointing latest at the same image.'
+            version_digest=$(docker buildx imagetools inspect "$image" --format '{{json .Manifest}}' | jq -r .digest)
+            latest_digest=$(docker buildx imagetools inspect "${repo_image}:latest" --format '{{json .Manifest}}' 2>/dev/null | jq -r .digest || true)
+            if [ "$version_digest" != "$latest_digest" ]; then
+              if ! docker buildx imagetools create -t "${repo_image}:latest" "$image"; then
+                latest_manifest_digest=$(docker buildx imagetools inspect "${repo_image}:latest" --format '{{json .Manifest}}' | jq -r .digest)
+                curl -sf -X DELETE -H "Authorization: Bearer ${GHCR_TOKEN}" "https://ghcr.io/v2/${GITHUB_REPOSITORY,,}/manifests/${latest_manifest_digest}"
+                docker buildx imagetools create -t "${repo_image}:latest" "$image"
+              fi
+            else
+              echo 'latest already points at the published image.'
+            fi
+          else
+            docker push "$image"
+            docker tag "$image" "${repo_image}:latest"
+            docker push "${repo_image}:latest"
           fi
-          if ! grep -qiE 'no such manifest|manifest unknown' "$RUNNER_TEMP/registry-error"; then
-            cat "$RUNNER_TEMP/registry-error" >&2
-            exit 1
-          fi
-          docker push "$image"
           docker buildx imagetools inspect "$image"
