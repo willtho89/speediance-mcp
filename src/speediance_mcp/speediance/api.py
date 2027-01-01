@@ -22,6 +22,7 @@ from .client import (
     WrongNamespace,
     resolve_language,
 )
+from .course_report import COURSE_DETAIL, bind_course, checked_sets, course_day, is_program
 from .routes import FREE_INTERVALS_ROUTE, SUMMARY_ROUTES, detail_path, routes_to_try
 from .writes import wire_body
 
@@ -119,7 +120,15 @@ class SpeedianceAPI:
         if not refresh and cached and self._clock() - cached[0] < HISTORY_TTL:
             return cached[1]
         rows = self.history(HISTORY_START, self.today().isoformat())
-        index = {int(r["trainingId"]): r for r in rows if r.get("trainingId")}
+        index: dict[int, JsonObject] = {}
+        for row in rows:
+            if not row.get("trainingId"):
+                continue
+            tid = int(row["trainingId"])
+            if tid in index and (is_program(row) or is_program(index[tid]) or index[tid].get("_ambiguousCourse")):
+                index[tid] = {"trainingId": tid, "_ambiguousCourse": True}
+            else:
+                index[tid] = row
         with self._lock:
             self._history_cache = (self._clock(), index)
         return index
@@ -130,10 +139,19 @@ class SpeedianceAPI:
         record = self.history_index().get(tid) or self.history_index(refresh=True).get(tid)
         if record is None:
             raise SessionNotFound(f"Session {tid} isn't in this account's training history.")
+        if record.get("_ambiguousCourse"):
+            raise SpeedianceError("Ambiguous course history identifier.")
         return record
 
     def session_payload(self, record: JsonObject) -> tuple[str, object]:
+        if record.get("_ambiguousCourse"):
+            raise SpeedianceError("Ambiguous course history identifier.")
         tid = int(record["trainingId"])
+        if is_program(record):
+            day = course_day(record)
+            course = bind_course(record, self.calendar(day.strftime("%Y-%m"), require_list=True))
+            data = self.client.request("GET", detail_path(COURSE_DETAIL, tid), response_check="list")
+            return COURSE_DETAIL, checked_sets(data, tid, course)
         candidates = routes_to_try(record.get("type"))
         for route in candidates:
             try:

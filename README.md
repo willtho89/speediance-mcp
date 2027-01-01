@@ -555,6 +555,15 @@ and [planned sessions (#6)](https://github.com/labatt/speediance-mcp/pull/6).
 
 ### Training analysis
 
+For history type 6 with `courseMode=2`, the server verifies the completed type-2 calendar
+entry against the history date, training ID and course identity. It reads only
+`courseTrainingInfoDetail` for that completion. Ambiguous matches and rejected requests
+are errors. Planned sets never supply actual reps or weights. When the course response
+contains no completed sets, all three detail tools return `detailStatus: details_unavailable`.
+This leaves recording status unknown. With a completed log, `no_matching_telemetry`
+or `no_matching_speeds` applies only to the requested measurements and movement filter.
+See the [read-only course diagnostic](docs/course-diagnostic.md) for live verification.
+
 Use a completed session's `trainingId` from `get_calendar` as `training_id` for `get_rep_analysis`
 or `get_velocity_loss`. Pass `group_id` to focus on one movement. Both tools support custom workouts,
 courses, AI workouts, Free Lift and quick lifts when the session contains rep measurements.

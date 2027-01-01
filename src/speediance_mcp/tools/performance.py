@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import datetime as dt
 from statistics import mean
-from typing import Annotated, TypedDict
+from typing import Annotated, NotRequired, TypedDict
 
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
 from ..models import JsonObject
+from ..speediance.course_report import is_program
 from ..speediance.parsing import is_cardio, nonnegative
 from ..speediance.routes import FREE_ROUTE, MANUAL_TYPE
 from ..speediance.telemetry import Rep, RepExercise, RepSet, Side, rep_exercises
@@ -18,16 +19,19 @@ from .coaching import MAX_SESSIONS_SCANNED
 from .context import App
 
 
-def _traces(app: App, record: JsonObject, group_id: int) -> list[RepExercise]:
+def _traces(app: App, record: JsonObject, group_id: int) -> list[RepExercise] | None:
     if is_health_import(record) or record.get("type") == MANUAL_TYPE:
         return []
     route, payload = app.api.session_payload(record)
+    if is_program(record) and not payload:
+        return None
     if route == FREE_ROUTE and isinstance(payload, dict) and not payload.get("actionList") and not is_cardio(payload):
         payload = app.api.free_intervals(record["trainingId"])
     return rep_exercises(payload, group_id)
 
 
 class RepAnalysis(TypedDict):
+    detailStatus: NotRequired[str]
     trainingId: int
     displayUnit: str
     exercises: list[RepExercise]
@@ -36,9 +40,14 @@ class RepAnalysis(TypedDict):
 def get_rep_analysis(app: App, training_id: int, group_id: int = 0) -> RepAnalysis:
     """Per-rep cable speed (m/s), power (W), travel (m) and Speediance's exercise scores
     for one session. Optionally select a movement by group_id. Left and right have independent
-    sample positions. Empty exercises means no matching telemetry."""
-    exercises = _traces(app, app.api.find_session(training_id), group_id)
-    return {"trainingId": training_id, "displayUnit": app.api.unit, "exercises": exercises}
+    sample positions. For mode-2 courses, details_unavailable means the set log itself is unavailable.
+    Otherwise empty exercises means no matching telemetry."""
+    record = app.api.find_session(training_id)
+    exercises = _traces(app, record, group_id)
+    result: RepAnalysis = {"trainingId": training_id, "displayUnit": app.api.unit, "exercises": exercises or []}
+    if is_program(record) and not exercises:
+        result["detailStatus"] = "details_unavailable" if exercises is None else "no_matching_telemetry"
+    return result
 
 
 class CableVelocity(TypedDict):
@@ -61,6 +70,7 @@ class VelocityExercise(TypedDict):
 
 
 class VelocityReport(TypedDict):
+    detailStatus: NotRequired[str]
     trainingId: int
     exercises: list[VelocityExercise]
 
@@ -83,9 +93,12 @@ def _velocity(reps: list[Rep], count: int | None, first_peak: float | None) -> C
 def get_velocity_loss(app: App, training_id: int, group_id: int = 0) -> VelocityReport:
     """Per cable, lossPct compares the final rep with the fastest in its set. vsFirstSetPct
     compares each peak with the first recorded peak for that cable and exercise. Negative means
-    faster. Loads and modes can vary between sets. Optionally filter by group_id."""
+    faster. Loads and modes can vary between sets. Optionally filter by group_id.
+    details_unavailable means the set log itself is unavailable, so speed recording is unknown."""
     exercises: list[VelocityExercise] = []
-    for exercise in _traces(app, app.api.find_session(training_id), group_id):
+    record = app.api.find_session(training_id)
+    traces = _traces(app, record, group_id)
+    for exercise in traces or []:
         first: dict[Side, float] = {}
         sets: list[VelocitySet] = []
         for trace in exercise["sets"]:
@@ -100,7 +113,10 @@ def get_velocity_loss(app: App, training_id: int, group_id: int = 0) -> Velocity
                 sets.append(entry)
         if sets:
             exercises.append({"groupId": exercise["groupId"], "name": exercise["name"], "sets": sets})
-    return {"trainingId": training_id, "exercises": exercises}
+    result: VelocityReport = {"trainingId": training_id, "exercises": exercises}
+    if is_program(record) and not exercises:
+        result["detailStatus"] = "details_unavailable" if traces is None else "no_matching_speeds"
+    return result
 
 
 class CableComparison(TypedDict):
@@ -141,7 +157,7 @@ def get_strength_balance(
     recent = sorted(weighted, key=lambda r: str(r["startTime"]))[-MAX_SESSIONS_SCANNED:]
     comparisons: list[CableComparison] = []
     for record in recent:
-        for exercise in _traces(app, record, group_id):
+        for exercise in _traces(app, record, group_id) or []:
             pairs = [(left, right) for trace in exercise["sets"] if trace["bilateralEqualLoad"]
                      and (left := _mean_power(trace, "left")) and (right := _mean_power(trace, "right"))]
             if not pairs:

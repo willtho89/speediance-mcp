@@ -10,6 +10,9 @@ from __future__ import annotations
 FREE_ROUTE = "freeTraining"
 FREE_INTERVALS_ROUTE = "freeTrainingDetail"
 
+# History type 6 with courseMode 2 requires calendar verification in session_payload.
+# Keep the legacy mapping for records without that evidence.
+
 # Type 10 is a workout logged off the machine through the app's own manual entry.
 # Verified live 2026-09-29: the record carries title, sport type, duration, calories,
 # heart rate and distance, and NO exercises — Speediance's manual record has no field for

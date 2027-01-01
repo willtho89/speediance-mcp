@@ -8,10 +8,12 @@ from typing import Annotated, TypedDict
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
+from ..library import exercise_group_id as positive_id
 from ..models import Exercise, JsonObject
 from ..speediance import offmachine as offmachine_adapt
 from ..speediance.api import PLAN_CALENDAR_TYPES, SessionNotFound
 from ..speediance.client import SpeedianceError
+from ..speediance.course_report import is_program
 from ..speediance.parsing import (
     derive_cardio_stats,
     downsample,
@@ -73,7 +75,8 @@ def get_calendar(app: App, month: str) -> JsonObject:
             continue
         day = by_date.setdefault(date, {"date": date, "trainingPlanList": []})
         plans = day.setdefault("trainingPlanList", [])
-        if any(isinstance(p, dict) and p.get("trainingId") == record.get("trainingId") for p in plans):
+        tid = positive_id(record.get("trainingId"))
+        if tid and any(isinstance(p, dict) and positive_id(p.get("trainingId")) == tid for p in plans):
             continue
         plans.append({"trainingId": record.get("trainingId"), "type": record.get("type"),
                       "title": record.get("title"), "isFinish": 1, "source": "history",
@@ -134,7 +137,9 @@ def get_session_detail(app: App, training_id: int, type: int = 0) -> JsonObject:
         return out
     route, payload = app.api.session_payload(record)
     parsed = session_exercises(app, route, payload, record["trainingId"])
-    if route == FREE_ROUTE and isinstance(payload, dict):
+    if is_program(record):
+        summary: JsonObject = {}
+    elif route == FREE_ROUTE and isinstance(payload, dict):
         summary = payload
     else:
         summary = app.api.session_summary(route, record["trainingId"])
@@ -143,6 +148,9 @@ def get_session_detail(app: App, training_id: int, type: int = 0) -> JsonObject:
            "sessionType": record.get("type"), "displayUnit": app.api.unit,
            "exercises": parsed["exercises"], "warnings": parsed["warnings"],
            "heartRateAvailable": bool(find_uuid(route, payload)) and _heart_rate_present(parsed["exercises"])}
+    if is_program(record) and not payload:
+        out["detailStatus"] = "details_unavailable"
+        parsed["warnings"].append("No completed sets returned for this course. Recording status is unknown.")
     if any("personalBests" in ex for ex in parsed["exercises"]):
         out["personalBests"] = [{"exercise": ex["name"], "kinds": ex["personalBests"]}
                                 for ex in parsed["exercises"] if ex.get("personalBests")]
